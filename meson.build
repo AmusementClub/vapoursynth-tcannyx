@@ -1,4 +1,4 @@
-project('TCanny', 'cpp', version: '1', meson_version: '>=1.3.0',
+project('TCanny', 'cpp', version: '2', meson_version: '>=1.3.0',
   default_options: ['cpp_std=c++17', 'buildtype=release', 'warning_level=2', 'b_lto=true'])
 
 cc = meson.get_compiler('cpp')
