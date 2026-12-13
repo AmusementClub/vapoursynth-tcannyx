@@ -502,7 +502,8 @@ void tcannyProcessCpu(const VSFrame *src, VSFrame *dst, const TCannyData *d, con
     // Fused SIMD NMS cycles three rows, scalar NMS needs a full plane with both halos.
     const bool edges = d->mode == 0;
     const size_t rows = d->mode == -1 ? 1 : (edges && pool.simd ? 3 : height);
-    ensureBuffer<float>(scratch.blur, scratch.blurCount, pitch * height, d->alignment);
+    const size_t blurHeight = edges && pool.simd ? tcannyBlurDepth(d->op) : height;
+    ensureBuffer<float>(scratch.blur, scratch.blurCount, pitch * blurHeight, d->alignment);
     ensureBuffer<float>(scratch.gradient, scratch.gradientCount, pitch * (rows + 2), d->alignment);
     if (edges)
         ensureBuffer<int>(scratch.direction, scratch.directionCount, stride * (pool.simd ? 3 : height), d->alignment);
@@ -526,7 +527,7 @@ void tcannyProcessCpu(const VSFrame *src, VSFrame *dst, const TCannyData *d, con
     // Test builds: make any read of stale scratch contents visible. Level 2 also poisons the gradient halo.
     {
         const float nan = std::numeric_limits<float>::quiet_NaN();
-        std::fill_n(scratch.blur.get(), pitch * height, nan);
+        std::fill_n(scratch.blur.get(), pitch * blurHeight, nan);
         if (scratch.direction) std::fill_n(scratch.direction.get(), scratch.directionCount, 0x7FFFFFFF);
         if (scratch.found) std::fill_n(scratch.found.get(), width * height, true);
         if (scratch.edgeMap) std::fill_n(scratch.edgeMap.get(), scratch.edgeMapCount, uint8_t{0xFF});

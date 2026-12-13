@@ -130,6 +130,20 @@ def run_hysteresis_tests(core) -> None:
         assert np.array_equal(np.asarray(actual[0]), np.asarray(expected[0])), label
 
 
+def run_rolling_tests(core) -> None:
+    """GRAYS mode -1 preserves the exact float intermediate, including its mirrored borders."""
+    for w, h, sigma in ((3, 3, 0.5), (17, 4, 1.0), (31, 6, 1.5), (65, 19, 1.5)):
+        src = noise_clip(core, vs.GRAYS, w, h, 42, 2, 0.9)
+        for sx, sy in ((sigma, sigma), (sigma, 0.0), (0.0, sigma)):
+            blurred = core.tcannyx.TCanny(src, mode=-1, sigma=sx, sigma_v=sy, backend="cpu")
+            for op in (0, 1, 2, 3, 4, 6):
+                direct = core.tcannyx.TCanny(src, mode=0, op=op, sigma=sx, sigma_v=sy, backend="cpu")
+                split = core.tcannyx.TCanny(blurred, mode=0, op=op, sigma=0.0, backend="cpu")
+                for n in range(2):
+                    a, b = direct.get_frame(n), split.get_frame(n)
+                    assert np.asarray(a[0]).tobytes() == np.asarray(b[0]).tobytes(), (w, h, sx, sy, op, n)
+
+
 def run_scratch_reuse_tests(core) -> None:
     """One instance sees alternating clips on several threads; every frame must equal a fresh instance's output."""
     old_threads = core.num_threads
@@ -169,6 +183,7 @@ def main() -> None:
     run_small_plane_tests(core)
     run_backend_tests(core)
     run_format_tests(core)
+    run_rolling_tests(core)
     run_scratch_reuse_tests(core)
     run_hysteresis_tests(core)
 

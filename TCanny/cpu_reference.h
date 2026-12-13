@@ -22,6 +22,9 @@ using unique_float = std::unique_ptr<float[], decltype(&vsh::vsh_aligned_free)>;
 using unique_int = std::unique_ptr<int[], decltype(&vsh::vsh_aligned_free)>;
 using unique_u8 = std::unique_ptr<uint8_t[], decltype(&vsh::vsh_aligned_free)>;
 
+// A gradient row consumes a vertical radius of one, or two for FDOG.
+inline int tcannyBlurDepth(int op) noexcept { return op == FDOG ? 5 : 3; }
+
 // Row pitch of the SIMD path's mode-0 edge map (cpu_simd.cpp): a one-pixel zero border on each side plus room for a
 // whole vector written past the last pixel, at least 64 so that a 64-byte read from any interior row stays in the map.
 inline size_t tcannyEdgeMapStride(int width) noexcept { return (static_cast<size_t>(width) + 18 + 63) & ~static_cast<size_t>(63); }
