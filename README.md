@@ -18,7 +18,7 @@ Highlights:
   CPU reference exactly on the test host.
 - **Faster on the CPU.** Edge maps (`mode=0`) are 2.2-2.8x faster than the original. Gradients and blurs are as fast or
   slightly faster.
-- **ARM support.** NEON on Apple Silicon and Linux arm64 is 3.2-3.9x faster than plain C.
+- **ARM support.** Apple Silicon and Linux arm64 use NEON. On Linux, automatic dispatch also uses 128-bit SVE2 for edge detection when supported by the build and CPU.
 - **GPU processing** for clips that already live on the GPU (VapourSynth's GPU frames), with no hidden copies.
 
 ## Requirements
@@ -43,7 +43,8 @@ core.std.LoadPlugin("/path/to/libtcannyx.so")
 | Package | Backends |
 |---|---|
 | `linux-x64`, `windows-x64` | CPU, Vulkan, CUDA |
-| `linux-arm64`, `macos-arm64` | CPU (NEON) |
+| `linux-arm64` | CPU (NEON, SVE2-128) |
+| `macos-arm64` | CPU (NEON) |
 
 There is one plugin per platform. It loads on any machine, with or without a GPU: a backend that the machine cannot run
 fails only when you select it.
