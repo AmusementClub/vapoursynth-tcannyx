@@ -121,7 +121,7 @@ Differences:
 
 ## Performance
 
-Measured at 1080p, single thread, `sigma=1.5`, milliseconds per frame (lower is better):
+Historical results from the r1 release at 1080p, single thread, `sigma=1.5`, milliseconds per frame (lower is better):
 
 | CPU | Mode | TCanny r14 | tcannyx |
 |---|---|---|---|
@@ -137,10 +137,14 @@ At 16 threads on the 5950X, edge maps run at 0.99 ms per frame against 2.55 ms f
 On an RTX 5080, a 1080p 8-bit clip that stays on the GPU runs at about 4,400 frames per second with the edge map, and
 9,600 with the gradient (Vulkan, 16 threads).
 
+For r2 measurements against r1, see the [release notes](https://github.com/AmusementClub/vapoursynth-tcannyx/releases/tag/r2).
+
 Tips:
-- GPU backends stop scaling at about 4-8 VapourSynth threads.
+- GPU backends stop scaling at about 4-8 VapourSynth threads. Keep frames on the GPU between filters when possible.
 - Edge maps cost more on smooth input (large `sigma`), because edges get longer to trace.
-- The CPU backend uses about 27 MB of working memory per frame in flight at 1080p (about 105 MB at 4K).
+- SIMD edge detection keeps a byte map for the largest processed plane (about 2.1 MB at 1080p or 8.4 MB at 4K,
+  including padding). Add the rolling rows, the radius-dependent integer blur workspace and the content-dependent
+  edge stack for each in-flight frame. Blur-only and gradient-only SIMD processing skip the map.
 
 ## Building from source
 
@@ -158,6 +162,9 @@ meson test -C build
 The built plugin is `build/libtcannyx.so` (`tcannyx.dll` on Windows, `libtcannyx.dylib` on macOS).
 
 Notes:
+- **CPU profiling.** Configure a separate build with `-Dprofiling=true` and run it with `TCANNY_PROF=1`.
+  Each filter reports stage times to stderr when freed. Times include warm-up and sum work across planes
+  and concurrent frames, so they do not measure end-to-end latency. SIMD mode 0 reports gradient and NMS together.
 - **Highway.** The CPU code uses [Highway](https://github.com/google/highway) 1.4 or newer for SIMD. An installed copy
   is used if found; otherwise Meson downloads it automatically. Add `--force-fallback-for=libhwy` to always use the
   bundled copy, which is what the releases do.

@@ -17,15 +17,15 @@
 
 class HysteresisDepthHint {
 public:
-    static constexpr uint32_t kMinBatch = 2;
+    static constexpr uint32_t kMinBatch = 1;
     static constexpr uint32_t kMaxBatch = 256;
 
     // Size of the first batch of the next frame: enough for the deepest of the last few frames plus the idle pass that
-    // proves convergence, rounded up to a multiple of 2 (the tile pass needs only a handful of passes and an idle one costs about as much as a working one).
+    // proves convergence. An extra idle pass costs about as much as a working one.
     uint32_t firstBatch() const noexcept {
         uint32_t deepest = 0;
         for (const auto &depth : recent_) deepest = std::max(deepest, depth.load(std::memory_order_relaxed));
-        const uint32_t wanted = (deepest + 1 + 1) / 2 * 2;
+        const uint32_t wanted = deepest + 1;
         return std::clamp(wanted, kMinBatch, kMaxBatch);
     }
 

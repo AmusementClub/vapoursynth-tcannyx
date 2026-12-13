@@ -109,6 +109,44 @@ def planes_of(frame):
     return [np.array(frame[p]) for p in range(frame.format.num_planes)]
 
 
+def run_hysteresis_tests(core) -> None:
+    """Exercise diagonal contacts, weak chains and zero borders across SIMD blocks."""
+    import hysteresis_corpus as corpus
+
+    # With GRAY8, no blur and these plateau values, gradient and direction agree
+    # across targets. Compare the SIMD trace with the independent scalar flood fill.
+    for label, w, h, paint, _ in corpus.cases(include_large=False):
+        base = blank(core, vs.GRAY8, w, h)
+        pixels = np.rint(paint(0, h, w) * 255).astype(np.uint8)
+
+        def fill(n, f):
+            frame = f.copy()
+            np.asarray(frame[0])[:] = pixels
+            return frame
+
+        source = base.std.ModifyFrame([base], fill)
+        expected = run_ok(core, source, opt=1, **corpus.KW)
+        actual = run_ok(core, source, opt=0, **corpus.KW)
+        assert np.array_equal(np.asarray(actual[0]), np.asarray(expected[0])), label
+
+
+def run_rolling_tests(core) -> None:
+    """GRAYS mode -1 preserves the exact float intermediate, including its mirrored borders."""
+    for w, h, sigma in ((3, 3, 0.5), (17, 4, 1.0), (31, 6, 1.5), (65, 19, 1.5)):
+        src = noise_clip(core, vs.GRAYS, w, h, 42, 2, 0.9)
+        for sx, sy in ((sigma, sigma), (sigma, 0.0), (0.0, sigma)):
+            blurred = core.tcannyx.TCanny(src, mode=-1, sigma=sx, sigma_v=sy, backend="cpu")
+            for mode in (0, 1):
+                for op in range(7):
+                    if mode == 0 and op == 5:
+                        continue
+                    direct = core.tcannyx.TCanny(src, mode=mode, op=op, sigma=sx, sigma_v=sy, backend="cpu")
+                    split = core.tcannyx.TCanny(blurred, mode=mode, op=op, sigma=0.0, backend="cpu")
+                    for n in range(2):
+                        a, b = direct.get_frame(n), split.get_frame(n)
+                        assert np.asarray(a[0]).tobytes() == np.asarray(b[0]).tobytes(), (w, h, sx, sy, mode, op, n)
+
+
 def run_scratch_reuse_tests(core) -> None:
     """One instance sees alternating clips on several threads; every frame must equal a fresh instance's output."""
     old_threads = core.num_threads
@@ -148,7 +186,9 @@ def main() -> None:
     run_small_plane_tests(core)
     run_backend_tests(core)
     run_format_tests(core)
+    run_rolling_tests(core)
     run_scratch_reuse_tests(core)
+    run_hysteresis_tests(core)
 
 
 if __name__ == "__main__":

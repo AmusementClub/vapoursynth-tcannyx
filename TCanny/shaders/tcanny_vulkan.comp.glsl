@@ -47,9 +47,34 @@ float load_src(int x, int y) {
     if (params.bytes_per_sample == 2u) return float((word >> shift) & 65535u);
     return uintBitsToFloat(word);
 }
+// Constant loop bounds for common interior radii. Keep tap order and mirror only at borders.
 float vertical_pass(int x, int y) {
     int r = params.radius_v;
     if (r == 0) return load_src(x, y);
+    if (y >= r && y < int(params.height) - r) {
+        if (r == 5) {
+            precise float sum = 0.0;
+            for (int k = -5; k <= 5; ++k) {
+                precise float s = load_src(x, y + k);
+                sum += s * params.weights_v.data[k + 5];
+            }
+            return sum;
+        }
+        if (r == 12) {
+            precise float sum = 0.0;
+            for (int k = -12; k <= 12; ++k) {
+                precise float s = load_src(x, y + k);
+                sum += s * params.weights_v.data[k + 12];
+            }
+            return sum;
+        }
+        precise float sum = 0.0;
+        for (int k = -r; k <= r; ++k) {
+            precise float s = load_src(x, y + k);
+            sum += s * params.weights_v.data[k + r];
+        }
+        return sum;
+    }
     precise float sum = 0.0;
     for (int k = -r; k <= r; ++k) {
         precise float s = load_src(x, mirror_coord(y + k, int(params.height)));
@@ -61,6 +86,30 @@ float horizontal_pass(int x, int y) {
     int r = params.radius_h;
     uint row = uint(y) * params.width;
     if (r == 0) return params.temp_h.data[row + uint(x)];
+    if (x >= r && x < int(params.width) - r) {
+        if (r == 5) {
+            precise float sum = 0.0;
+            for (int k = -5; k <= 5; ++k) {
+                precise float s = params.temp_h.data[row + uint(x + k)];
+                sum += s * params.weights_h.data[k + 5];
+            }
+            return sum;
+        }
+        if (r == 12) {
+            precise float sum = 0.0;
+            for (int k = -12; k <= 12; ++k) {
+                precise float s = params.temp_h.data[row + uint(x + k)];
+                sum += s * params.weights_h.data[k + 12];
+            }
+            return sum;
+        }
+        precise float sum = 0.0;
+        for (int k = -r; k <= r; ++k) {
+            precise float s = params.temp_h.data[row + uint(x + k)];
+            sum += s * params.weights_h.data[k + r];
+        }
+        return sum;
+    }
     precise float sum = 0.0;
     for (int k = -r; k <= r; ++k) {
         precise float s = params.temp_h.data[row + uint(mirror_coord(x + k, int(params.width)))];
@@ -96,7 +145,7 @@ void store_pixel(uint x, uint y, float value) {
 // instead of per pixel with atomicCompSwap (four or two invocations used to contend for every word). Pixels past the
 // width write 0 into the row padding. The host dispatches the store stage over words in that case (same condition).
 bool word_store() {
-    return params.bytes_per_sample < 4u && (params.dst_stride & 3u) == 0u && (params.stage == 0u || params.stage == 3u);
+    return params.bytes_per_sample < 4u && (params.dst_stride & 3u) == 0u && (params.stage == 0u || params.stage == 3u || params.stage == 7u);
 }
 uint quantize(float value) { return uint(min(floor(value + 0.5), float(params.peak))); }
 // Correctly rounded float square root. The built-in sqrt is only specified to a few ULP and the
@@ -162,6 +211,7 @@ float gradient_at(int x, int y, out float ogx, out float ogy) {
 }
 // Value of a pixel in modes -1 and 1 before integer rounding.
 float output_value(int x, int y) {
+    if (params.stage == 7u) return horizontal_pass(x, y);
     if (params.mode == -1) return blurred_sample(x, y);
     float gx, gy;
     precise float magnitude = gradient_at(x, y, gx, gy);
