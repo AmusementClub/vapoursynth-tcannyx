@@ -710,6 +710,7 @@ void filter_simd(const VSFrame* src, VSFrame* dst, const TCannyData* const VS_RE
             const auto width{ vsapi->getFrameWidth(src, plane) };
             const auto height{ vsapi->getFrameHeight(src, plane) };
             const auto stride{ vsapi->getStride(src, plane) / d->vi->format.bytesPerSample };
+            const auto dstStride{ vsapi->getStride(dst, plane) / d->vi->format.bytesPerSample };
             const auto bgStride{ stride + d->radiusAlign * 2 };
             auto srcp{ reinterpret_cast<const pixel_t*>(vsapi->getReadPtr(src, plane)) };
             auto dstp{ reinterpret_cast<pixel_t*>(vsapi->getWritePtr(dst, plane)) };
@@ -753,10 +754,10 @@ void filter_simd(const VSFrame* src, VSFrame* dst, const TCannyData* const VS_RE
 #endif
                 traceEdges(scratch->edgeMap.get(), scratch->edgeStack, width, height, mapStride);
                 CPU_END_STAGE(trace);
-                binarizeEdgeMap(scratch->edgeMap.get(), dstp, width, height, mapStride, stride, d->peak);
+                binarizeEdgeMap(scratch->edgeMap.get(), dstp, width, height, mapStride, dstStride, d->peak);
                 CPU_END_STAGE(output);
             } else {
-                RollingOutput<pixel_t> out{ window, gradient, dstp, stride };
+                RollingOutput<pixel_t> out{ window, gradient, dstp, dstStride };
                 produce(out, gradient - bgStride);
 #ifdef TCANNY_PROF
                 if (stageStart) {

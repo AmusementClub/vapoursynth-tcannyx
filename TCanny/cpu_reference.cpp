@@ -348,6 +348,7 @@ static void filter_c(const VSFrame* src, VSFrame* dst, const TCannyData* const V
             const auto width{ vsapi->getFrameWidth(src, plane) };
             const auto height{ vsapi->getFrameHeight(src, plane) };
             const auto stride{ vsapi->getStride(src, plane) / d->vi->format.bytesPerSample };
+            const auto dstStride{ vsapi->getStride(dst, plane) / d->vi->format.bytesPerSample };
             const auto bgStride{ stride + d->radiusAlign * 2 };
             auto srcp{ reinterpret_cast<const pixel_t*>(vsapi->getReadPtr(src, plane)) };
             auto dstp{ reinterpret_cast<pixel_t*>(vsapi->getWritePtr(dst, plane)) };
@@ -382,11 +383,11 @@ static void filter_c(const VSFrame* src, VSFrame* dst, const TCannyData* const V
             }
 
             if (d->mode == 0)
-                binarizeCE(blur, dstp, width, height, bgStride, stride, d->peak);
+                binarizeCE(blur, dstp, width, height, bgStride, dstStride, d->peak);
             else if (d->mode == 1)
-                discretizeGM(gradient, dstp, width, height, bgStride, stride, d->peak);
+                discretizeGM(gradient, dstp, width, height, bgStride, dstStride, d->peak);
             else
-                discretizeGM<pixel_t, false>(blur, dstp, width, height, bgStride, stride, d->peak);
+                discretizeGM<pixel_t, false>(blur, dstp, width, height, bgStride, dstStride, d->peak);
             CPU_END_STAGE(output);
         }
     }
