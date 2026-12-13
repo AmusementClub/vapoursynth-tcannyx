@@ -168,13 +168,17 @@ if get_option('tests')
   direction_exe = executable('tcanny-direction-test', 'tests/direction_test.cpp',
     include_directories: include_directories('TCanny', 'tests'), dependencies: hwy)
   test('tcanny-direction', direction_exe, timeout: 300)
-  test('tcanny-vs-integration', py,
+  test('tcanny-vs-integration', py, depends: plugin_module,
     args: ['-B', meson.project_source_root() / 'tests/vs_integration.py', '--plugin', plugin_module.full_path()])
+  if get_option('profiling')
+    test('tcanny-cpu-profile', py, depends: plugin_module,
+      args: ['-B', meson.project_source_root() / 'tests/cpu_profile.py', plugin_module.full_path()])
+  endif
   test('tcanny-shader-twins', py,
     args: ['-B', meson.project_source_root() / 'tests/check_shader_twins.py'])
-  test('tcanny-cpu-golden', py,
+  test('tcanny-cpu-golden', py, depends: plugin_module,
     args: ['-B', meson.project_source_root() / 'tests/cpu_golden.py', '--plugin', plugin_module.full_path()])
-  test('tcanny-cpu-simd', py,
+  test('tcanny-cpu-simd', py, depends: plugin_module,
     args: ['-B', meson.project_source_root() / 'tests/cpu_simd_digest.py', '--plugin', plugin_module.full_path(), '--pinned'],
     timeout: 300)
 endif

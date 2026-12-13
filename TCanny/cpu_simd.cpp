@@ -169,7 +169,24 @@ static void gaussianBlurRing(const pixel_t* srcp, float* temp, float* dstp, cons
 
     for (auto y{ 0 }; y < height; y++) {
         const float* const* taps{ window.taps() };
-        for (auto x{ 0 }; x < width; x += step) {
+        // Four independent FMA chains share each weight without reordering any pixel's taps.
+        int x{ 0 };
+        for (; x <= width - 4 * step; x += 4 * step) {
+            auto s0 = hn::Zero(df), s1 = s0, s2 = s0, s3 = s0;
+            for (auto v{ 0 }; v < diameter; v++) {
+                const auto weight = hn::Set(df, weightsV[v]);
+                const float *row = taps[v] + x;
+                s0 = hn::MulAdd(hn::LoadU(df, row), weight, s0);
+                s1 = hn::MulAdd(hn::LoadU(df, row + step), weight, s1);
+                s2 = hn::MulAdd(hn::LoadU(df, row + 2 * step), weight, s2);
+                s3 = hn::MulAdd(hn::LoadU(df, row + 3 * step), weight, s3);
+            }
+            hn::Store(s0, df, temp + x);
+            hn::Store(s1, df, temp + x + step);
+            hn::Store(s2, df, temp + x + 2 * step);
+            hn::Store(s3, df, temp + x + 3 * step);
+        }
+        for (; x < width; x += step) {
             auto sum{ hn::Zero(df) };
 
             for (auto v{ 0 }; v < diameter; v++)
@@ -183,7 +200,23 @@ static void gaussianBlurRing(const pixel_t* srcp, float* temp, float* dstp, cons
             temp[width - 1 + i] = temp[width - 1 - i];
         }
 
-        for (auto x{ 0 }; x < width; x += step) {
+        x = 0;
+        for (; x <= width - 4 * step; x += 4 * step) {
+            auto s0 = hn::Zero(df), s1 = s0, s2 = s0, s3 = s0;
+            for (auto v{ -radiusH }; v <= radiusH; v++) {
+                const auto weight = hn::Set(df, weightsH[v]);
+                const float *row = temp + v + x;
+                s0 = hn::MulAdd(hn::LoadU(df, row), weight, s0);
+                s1 = hn::MulAdd(hn::LoadU(df, row + step), weight, s1);
+                s2 = hn::MulAdd(hn::LoadU(df, row + 2 * step), weight, s2);
+                s3 = hn::MulAdd(hn::LoadU(df, row + 3 * step), weight, s3);
+            }
+            storeScratch(s0, df, dstp + x);
+            storeScratch(s1, df, dstp + x + step);
+            storeScratch(s2, df, dstp + x + 2 * step);
+            storeScratch(s3, df, dstp + x + 3 * step);
+        }
+        for (; x < width; x += step) {
             auto sum{ hn::Zero(df) };
 
             for (auto v{ -radiusH }; v <= radiusH; v++)
@@ -460,9 +493,9 @@ static void detectEdge(float* blur, float* gradient, const int width, const int 
 // Mode 0 after the gradient. Upstream suppresses non-maxima into the blur plane, then runs hysteresis over it with a
 // found array and binarizes the pixels it set to FLT_MAX. The result is the set of pixels >= t_l that are 8-connected
 // to a pixel >= t_h, whatever the visiting order, so this path computes the same set with less memory traffic: NMS
-// classifies each pixel straight into a byte map (0 none, 1 weak, 2 strong; zero border, so no bounds checks), the
-// trace marks reached pixels 3, and the destination is written from the map.
-static constexpr uint8_t kStrong{ 2 }, kEdge{ 3 };  // 0 = none, 1 = weak
+// classifies each pixel straight into a byte map (0 none, 1 weak, 2 edge; zero border). Strong pixels start
+// as edges and tracing promotes connected weak pixels to the same value.
+static constexpr uint8_t kWeak{ 1 }, kEdge{ 2 };
 
 // One row of upstream's NMS, classified into the map. up/down are the gradient rows above and below (mirrored at the
 // plane's top and bottom, as upstream's halo rows), each with its columns -1 and width mirrored.
@@ -473,28 +506,27 @@ HWY_INLINE void nmsRow(const int* _direction, const float* up, const float* row,
     const hn::Rebind<uint8_t, DF> du8;
     const int step{ static_cast<int>(hn::Lanes(df)) };
     const auto one{ hn::Set(di, 1) };
-    mapRow[0] = 0;
+    // A gradient below the low threshold cannot survive classification. Skip
+    // the inactive prefix (often the whole row) without branching in the NMS loop.
+    int x = 0;
+    while (x < width && hn::AllTrue(df, hn::Lt(hn::Load(df, row + x), k(t_l))))
+        x += step;
+    std::fill_n(mapRow, x + 1, uint8_t{ 0 });
 
-    for (auto x{ 0 }; x < width; x += step) {
-        auto direction{ hn::Load(di, _direction + x) };
-
-        auto mask{ hn::RebindMask(df, hn::Eq(direction, hn::Zero(di))) };
-        auto gradient{ hn::Max(hn::LoadU(df, row + x + 1), hn::LoadU(df, row + x - 1)) };
-        auto result{ hn::IfThenElseZero(mask, gradient) };
-
-        mask = hn::RebindMask(df, hn::Eq(direction, hn::Set(di, 1)));
-        gradient = hn::Max(hn::LoadU(df, up + x + 1), hn::LoadU(df, down + x - 1));
-        result = hn::Or(result, hn::IfThenElseZero(mask, gradient));
-
-        mask = hn::RebindMask(df, hn::Eq(direction, hn::Set(di, 2)));
-        gradient = hn::Max(hn::LoadU(df, up + x), hn::LoadU(df, down + x));
-        result = hn::Or(result, hn::IfThenElseZero(mask, gradient));
-
-        mask = hn::RebindMask(df, hn::Eq(direction, hn::Set(di, 3)));
-        gradient = hn::Max(hn::LoadU(df, up + x - 1), hn::LoadU(df, down + x + 1));
-        result = hn::Or(result, hn::IfThenElseZero(mask, gradient));
-
-        gradient = hn::LoadU(df, row + x);
+    for (; x < width; x += step) {
+        const auto direction = hn::Load(di, _direction + x);
+        const auto horizontal = hn::Max(hn::LoadU(df, row + x + 1), hn::LoadU(df, row + x - 1));
+        const auto vertical = hn::Max(hn::LoadU(df, up + x), hn::LoadU(df, down + x));
+        const auto rising = hn::Max(hn::LoadU(df, up + x + 1), hn::LoadU(df, down + x - 1));
+        const auto falling = hn::Max(hn::LoadU(df, up + x - 1), hn::LoadU(df, down + x + 1));
+        // Select on the sign bit. Bin bit 1 picks the member of each pair
+        // (0/2 and 1/3), then bit 0 selects the axis or diagonal pair.
+        const auto high = hn::BitCast(df, hn::ShiftLeft<30>(direction));
+        const auto low = hn::BitCast(df, hn::ShiftLeft<31>(direction));
+        const auto axis = hn::IfNegativeThenElse(high, vertical, horizontal);
+        const auto diag = hn::IfNegativeThenElse(high, falling, rising);
+        const auto result = hn::IfNegativeThenElse(low, diag, axis);
+        const auto gradient = hn::Load(df, row + x);
         const auto value{ hn::IfThenElse(hn::Ge(gradient, result), gradient, k(fltLowest)) };  // upstream's NMS output
         const auto weak{ hn::IfThenElseZero(hn::RebindMask(di, hn::Ge(value, k(t_l))), one) };
         const auto strong{ hn::IfThenElseZero(hn::RebindMask(di, hn::Ge(value, k(t_h))), one) };
@@ -518,7 +550,11 @@ static void detectEdgeNms(float* blur, float* gradientRing, int* directionRing, 
     for (auto y{ 0 }; y < height; y++) {  // height >= 3 in mode 0 (checked at creation)
         rows.mirror();
         float* gy{ g(y) };
-        edgeRow<true>(rows.prev2, rows.prev, rows.cur, rows.next, rows.next2, gy, dir(y), width, op, scale);
+        // Let the default operator compile to a straight-line vector loop.
+        if (op == PREWITT)
+            edgeRow<true>(rows.prev2, rows.prev, rows.cur, rows.next, rows.next2, gy, dir(y), width, PREWITT, scale);
+        else
+            edgeRow<true>(rows.prev2, rows.prev, rows.cur, rows.next, rows.next2, gy, dir(y), width, op, scale);
         gy[-1] = gy[1];
         gy[width] = gy[width - 2];
         rows.advance(y);
@@ -529,8 +565,19 @@ static void detectEdgeNms(float* blur, float* gradientRing, int* directionRing, 
     nmsRow(dir(height - 1), g(height - 2), g(height - 1), g(height - 2), map + mapStride * height, width, mapStride, t_h, t_l);
 }
 
-// Depth-first from every strong pixel through weak and strong ones, as upstream's hysteresis but on the byte map.
-// (Classifying the 8 neighbours with three 4-byte loads instead of 8 branches was tried: 3-5% slower on Zen 3.)
+// StoreMaskBits numbers lanes from the low bit of the first byte.
+template<class D>
+HWY_INLINE uint64_t laneBits(D d, hn::MFromD<D> mask) {
+    uint64_t bits = 0;
+    hn::StoreMaskBits(d, mask, reinterpret_cast<uint8_t*>(&bits));
+#if HWY_IS_BIG_ENDIAN
+    bits = __builtin_bswap64(bits);
+#endif
+    return bits;
+}
+
+// A weak component belongs to the output iff it touches a strong pixel. Start DFS only
+// at such contacts, not at every strong pixel. A promoted pixel is also a valid seed.
 static void traceEdges(uint8_t* map, std::vector<int>& stack, const int width, const int height, const size_t mapStride) noexcept {
     const hn::CappedTag<uint8_t, 64> du;
     const int step{ static_cast<int>(hn::Lanes(du)) };
@@ -540,14 +587,25 @@ static void traceEdges(uint8_t* map, std::vector<int>& stack, const int width, c
 
     for (auto y{ 1 }; y <= height; y++) {
         uint8_t* row{ map + mapStride * y };
-        for (auto x{ 1 }; x <= width; x += step) {
-            // Reads up to 64 bytes past x: inside the map, because the pitch is at least 64 and the bottom border row exists.
-            if (hn::AllFalse(du, hn::Eq(hn::LoadU(du, row + x), hn::Set(du, kStrong))))
-                continue;
-            const auto stop{ std::min(x + step, width + 1) };
-            for (auto i{ x }; i < stop; i++) {
-                if (row[i] != kStrong)
-                    continue;
+        // Overlap two lanes so every pixel has both horizontal neighbours in at
+        // least one block. Keep the last load inside the row, even on the bottom halo.
+        for (int start = 0; start < width; start += step - 2) {
+            const int x = std::min(start, s - step);
+            const auto mid = hn::LoadU(du, row + x);
+            const auto weak = hn::Eq(mid, hn::Set(du, kWeak));
+            if (hn::AllFalse(du, weak)) continue;
+
+            // Bit 1 identifies edges even after OR'ing the three rows. Dilating
+            // that mask by one lane in either direction covers all eight neighbours.
+            const auto above = hn::LoadU(du, row + x - mapStride);
+            const auto below = hn::LoadU(du, row + x + mapStride);
+            const auto columns = hn::Or(mid, hn::Or(above, below));
+            const uint64_t edges = laneBits(du, hn::Gt(columns, hn::Set(du, kWeak)));
+            uint64_t bits = laneBits(du, weak) & (edges | (edges << 1) | (edges >> 1));
+            while (bits) {
+                const int i = x + static_cast<int>(hwy::Num0BitsBelowLS1Bit_Nonzero64(bits));
+                bits &= bits - 1;
+                if (row[i] != kWeak) continue;  // already reached from an earlier seed
                 row[i] = kEdge;
                 stack.push_back(s * y + i);
                 while (!stack.empty()) {
@@ -555,7 +613,7 @@ static void traceEdges(uint8_t* map, std::vector<int>& stack, const int width, c
                     stack.pop_back();
                     for (const auto o : offsets) {
                         auto& m{ map[p + o] };
-                        if (static_cast<uint8_t>(m - 1) < 2) {  // weak or strong, not yet reached
+                        if (m == kWeak) {
                             m = kEdge;
                             stack.push_back(p + o);
                         }
@@ -576,7 +634,18 @@ static void binarizeEdgeMap(const uint8_t* map, pixel_t* dstp, const int width, 
 
     for (auto y{ 0 }; y < height; y++) {
         const uint8_t* row{ map + mapStride * (y + 1) + 1 };
-        for (auto x{ 0 }; x < width; x += step) {
+        int x = 0;
+        if constexpr (std::is_same_v<pixel_t, uint8_t>) {
+            // A byte mask already has the desired 0/255 output. Only use full
+            // vectors here, leaving the tail to the original narrow stores.
+            const hn::CappedTag<uint8_t, 64> bytes;
+            const int lanes = static_cast<int>(hn::Lanes(bytes));
+            for (; x <= width - lanes; x += lanes) {
+                const auto edge = hn::Eq(hn::LoadU(bytes, row + x), hn::Set(bytes, kEdge));
+                hn::StoreU(hn::VecFromMask(bytes, edge), bytes, dstp + x);
+            }
+        }
+        for (; x < width; x += step) {
             const auto edge{ hn::Eq(hn::PromoteTo(di, hn::LoadU(du8, row + x)), hn::Set(di, kEdge)) };
 
             if constexpr (std::is_same_v<pixel_t, float>) {
@@ -638,6 +707,7 @@ void filter_simd(const VSFrame* src, VSFrame* dst, const TCannyData* const VS_RE
             auto gradient{ scratch->gradient.get() + bgStride + d->radiusAlign };
             auto direction{ scratch->direction.get() };
 
+            CPU_BEGIN_PLANE();
             if (d->radiusH[plane] && d->radiusV[plane])
                 if constexpr (kBlurRing<pixel_t>)
                     gaussianBlurRing(srcp, gradient, blur, width, height, stride, bgStride, d->radiusH[plane], d->radiusV[plane],
@@ -655,21 +725,26 @@ void filter_simd(const VSFrame* src, VSFrame* dst, const TCannyData* const VS_RE
                     gaussianBlurV(srcp, blur, width, height, stride, bgStride, d->radiusV[plane], d->weightsV[plane].data());
             else
                 copyPlane(srcp, blur, width, height, stride, bgStride);
+            CPU_END_STAGE(blur);
 
             if (d->mode == 0) {
                 const auto mapStride{ tcannyEdgeMapStride(width) };
                 detectEdgeNms(blur, gradient, direction, scratch->edgeMap.get(), width, height, stride, bgStride, d->op, d->scale,
                               mapStride, d->t_h, d->t_l);
+                CPU_END_STAGE(gradientNms);
                 traceEdges(scratch->edgeMap.get(), scratch->edgeStack, width, height, mapStride);
+                CPU_END_STAGE(trace);
                 binarizeEdgeMap(scratch->edgeMap.get(), dstp, width, height, mapStride, stride, d->peak);
             } else if (d->mode == 1) {
                 detectEdge(blur, gradient, width, height, bgStride, d->op, d->scale);
+                CPU_END_STAGE(gradient);
             }
 
             if (d->mode == 1)
                 discretizeGM(gradient, dstp, width, height, bgStride, stride, d->peak);
             else if (d->mode == -1)
                 discretizeGM<pixel_t, false>(blur, dstp, width, height, bgStride, stride, d->peak);
+            CPU_END_STAGE(output);
         }
     }
 }

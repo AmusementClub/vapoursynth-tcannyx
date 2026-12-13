@@ -109,6 +109,27 @@ def planes_of(frame):
     return [np.array(frame[p]) for p in range(frame.format.num_planes)]
 
 
+def run_hysteresis_tests(core) -> None:
+    """Exercise diagonal contacts, weak chains and zero borders across SIMD blocks."""
+    import hysteresis_corpus as corpus
+
+    # With GRAY8, no blur and these plateau values, gradient and direction agree
+    # across targets. Compare the SIMD trace with the independent scalar flood fill.
+    for label, w, h, paint, _ in corpus.cases(include_large=False):
+        base = blank(core, vs.GRAY8, w, h)
+        pixels = np.rint(paint(0, h, w) * 255).astype(np.uint8)
+
+        def fill(n, f):
+            frame = f.copy()
+            np.asarray(frame[0])[:] = pixels
+            return frame
+
+        source = base.std.ModifyFrame([base], fill)
+        expected = run_ok(core, source, opt=1, **corpus.KW)
+        actual = run_ok(core, source, opt=0, **corpus.KW)
+        assert np.array_equal(np.asarray(actual[0]), np.asarray(expected[0])), label
+
+
 def run_scratch_reuse_tests(core) -> None:
     """One instance sees alternating clips on several threads; every frame must equal a fresh instance's output."""
     old_threads = core.num_threads
@@ -149,6 +170,7 @@ def main() -> None:
     run_backend_tests(core)
     run_format_tests(core)
     run_scratch_reuse_tests(core)
+    run_hysteresis_tests(core)
 
 
 if __name__ == "__main__":

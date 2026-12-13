@@ -84,7 +84,8 @@ HWY_INLINE VF atan2Vcl(VF y, VF x) {
 
 // Upstream: bin = trunc(atan2(gy, gx) folded to [0, pi] * 4 / pi + 0.5), 4 wraps to 0.
 // 0 = horizontal gradient, 1 = gx and gy of the same sign, 2 = vertical, 3 = opposite signs.
-HWY_INLINE VI directionBinExact(VF gy, VF gx) {
+// Keep the two divisions and polynomial out of the hot gradient loop.
+static HWY_NOINLINE VI directionBinExact(VF gy, VF gx) {
     const DF df;
     const DI di;
     auto dr{ atan2Vcl(gy, gx) };
@@ -93,32 +94,33 @@ HWY_INLINE VI directionBinExact(VF gy, VF gx) {
     return hn::IfThenZeroElse(hn::Ge(bin, hn::Set(di, 4)), bin);
 }
 
-// The bin from |gy| / |gx| against tan(pi/8) and tan(3pi/8) with a relative margin of 1e-3 (about 3.5e-4 rad; the
-// float atan2 path is accurate to about 1e-6 in the scaled angle), so a lane decided here gets the bin upstream gets.
-// Both gradients exactly 0 give bin 0 upstream for every sign combination (traced through atan_f), so flat regions stay
-// here. Anything else near a boundary, non-finite, below 1e-30 (denormal products) or above 1e30 (overflowing products)
-// sends the whole vector through directionBinExact; on natural content that is about 1% of vectors.
+// Fold into the first octant. Both boundaries reduce to minor = major * tan(pi/8).
+// The old upper boundary used tan(3pi/8) * (1 +/- 0.001). After reciprocation the
+// larger relative margin is 0.001 / 0.999. Round it up to cover float rounding too.
+// Zero gradients map to bin 0. For other tiny, huge, non-finite or ambiguous inputs,
+// keep the entire vector on upstream's atan2 path.
 HWY_INLINE VI directionBin(VF gy, VF gx) {
     const DF df;
     const DI di;
-    constexpr double kTan1{ 0.41421356237309504880 };  // tan(pi/8)
-    constexpr double kTan3{ 2.41421356237309504880 };  // tan(3pi/8)
-    constexpr double kMargin{ 1e-3 };
-    const VF ax{ hn::Abs(gx) };
-    const VF ay{ hn::Abs(gy) };
-    const VF sum{ hn::Add(ax, ay) };  // NaN stays NaN, Inf stays Inf: both fail the range test
-    const MF zero{ hn::Eq(sum, hn::Zero(df)) };
-    const MF inRange{ hn::Or(zero, hn::And(hn::Ge(sum, k(1e-30f)), hn::Le(sum, k(1e30f)))) };
-    const MF horizontal{ hn::Or(zero, hn::Lt(ay, hn::Mul(k(static_cast<float>(kTan1 * (1 - kMargin))), ax))) };
-    const MF vertical{ hn::Gt(ay, hn::Mul(k(static_cast<float>(kTan3 * (1 + kMargin))), ax)) };
-    const MF diagonal{ hn::And(hn::Gt(ay, hn::Mul(k(static_cast<float>(kTan1 * (1 + kMargin))), ax)),
-                               hn::Lt(ay, hn::Mul(k(static_cast<float>(kTan3 * (1 - kMargin))), ax))) };
-    if (!hn::AllTrue(df, hn::And(inRange, hn::Or(hn::Or(horizontal, vertical), diagonal))))
+    constexpr double tanPiOver8 = 0.41421356237309504880;
+    constexpr double margin = 0.00101;
+    const VF ax = hn::Abs(gx), ay = hn::Abs(gy);
+    const VF sum = ax + ay;
+    const MF zero = hn::Eq(sum, hn::Zero(df));
+    if (hn::AllTrue(df, zero)) return hn::Zero(di);
+
+    const VF major = hn::Max(ax, ay), minor = hn::Min(ax, ay);
+    const VF diff = hn::MulSub(major, k(static_cast<float>(tanPiOver8)), minor);
+    const MF safe = hn::Gt(hn::Abs(diff), major * k(static_cast<float>(tanPiOver8 * margin)));
+    const MF normal = hn::And(hn::Ge(sum, k(1e-30f)), hn::Le(sum, k(1e30f)));
+    if (!hn::AllTrue(df, hn::Or(zero, hn::And(normal, safe))))
         return directionBinExact(gy, gx);
-    // Diagonal lanes have gx, gy != 0: same sign is bin 1, opposite signs bin 3.
-    const auto sameSign{ hn::Ge(hn::BitCast(di, hn::Xor(gx, gy)), hn::Zero(di)) };
-    const VI diag{ hn::IfThenElse(sameSign, hn::Set(di, 1), hn::Set(di, 3)) };
-    return hn::IfThenZeroElse(hn::RebindMask(di, horizontal), hn::IfThenElse(hn::RebindMask(di, vertical), hn::Set(di, 2), diag));
+
+    const VI straight = hn::IfThenElseZero(hn::RebindMask(di, hn::Gt(ay, ax)), hn::Set(di, 2));
+    // For diagonals the sign XOR supplies bit 1 of the bin (same sign 1, opposite 3).
+    const VI signs = hn::BitCast(di, hn::Xor(gx, gy));
+    const VI diag = hn::Or(hn::Set(di, 1), hn::And(hn::ShiftRight<30>(signs), hn::Set(di, 2)));
+    return hn::IfThenElse(hn::RebindMask(di, hn::Lt(diff, hn::Zero(df))), diag, straight);
 }
 
 }  // namespace HWY_NAMESPACE

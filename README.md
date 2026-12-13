@@ -140,7 +140,9 @@ On an RTX 5080, a 1080p 8-bit clip that stays on the GPU runs at about 4,400 fra
 Tips:
 - GPU backends stop scaling at about 4-8 VapourSynth threads.
 - Edge maps cost more on smooth input (large `sigma`), because edges get longer to trace.
-- The CPU backend uses about 27 MB of working memory per frame in flight at 1080p (about 105 MB at 4K).
+- For SIMD edge detection (mode 0), the fixed scratch buffers use about 11 MB per frame in flight at 1080p
+  (42 MB at 4K). The edge tracing stack grows separately with content. Other modes and scalar processing
+  use different buffer layouts.
 
 ## Building from source
 
@@ -158,6 +160,9 @@ meson test -C build
 The built plugin is `build/libtcannyx.so` (`tcannyx.dll` on Windows, `libtcannyx.dylib` on macOS).
 
 Notes:
+- **CPU profiling.** Configure a separate build with `-Dprofiling=true` and run it with `TCANNY_PROF=1`.
+  Each filter reports stage times to stderr when freed. Times include warm-up and sum work across planes
+  and concurrent frames, so they do not measure end-to-end latency. SIMD mode 0 reports gradient and NMS together.
 - **Highway.** The CPU code uses [Highway](https://github.com/google/highway) 1.4 or newer for SIMD. An installed copy
   is used if found; otherwise Meson downloads it automatically. Add `--force-fallback-for=libhwy` to always use the
   bundled copy, which is what the releases do.

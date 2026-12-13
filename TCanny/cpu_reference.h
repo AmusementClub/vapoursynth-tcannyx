@@ -1,6 +1,7 @@
 // GPL-3.0-or-later; adapted from HomeOfVapourSynthEvolution/VapourSynth-TCanny.
 #pragma once
 #include "TCanny.h"
+#include "prof.h"
 #include <algorithm>
 #include <limits>
 #include <memory>
@@ -28,6 +29,15 @@ inline size_t tcannyEdgeMapStride(int width) noexcept { return (static_cast<size
 inline size_t tcannyBlurRowsPitch(int width) noexcept { return (static_cast<size_t>(width) + 15) & ~static_cast<size_t>(15); }
 
 
+#ifdef TCANNY_PROF
+// Shared by all leases of one filter. Report after the last frame, including all planes.
+struct CpuProfile {
+    tcprof::Acc blur, gradient, nms, gradientNms, trace, output;
+    std::atomic<uint64_t> frames{0};
+    ~CpuProfile();
+};
+#endif
+
 // Per-frame working memory. Instances are pooled (see tcannyProcessCpu) and reused across frames, so nothing here may
 // be assumed to hold zeros or the previous frame's values; the one exception is the gradient halo (see gradientPitch).
 struct TCannyScratch {
@@ -45,6 +55,9 @@ struct TCannyScratch {
     // does not even use them), reproducibly; a placement effect, not code.
     unique_float blurRows{nullptr, vsh::vsh_aligned_free};  // SIMD vertical blur of integer formats: diameter rows of tcannyBlurRowsPitch
     size_t blurRowsCount{};
+#ifdef TCANNY_PROF
+    CpuProfile *profile{};
+#endif
 };
 // Upstream's hysteresis, kept as the scalar reference (opt=1); the SIMD path computes the same set with an edge map.
 static inline void hysteresis(float* VS_RESTRICT srcp, bool* VS_RESTRICT found, std::vector<std::pair<int, int>>& coordinates, const int width,
@@ -84,3 +97,16 @@ static inline void hysteresis(float* VS_RESTRICT srcp, bool* VS_RESTRICT found, 
         }
     }
 }
+
+// Each plane starts with blur (or input conversion). Mark the end of each consecutive stage.
+#ifdef TCANNY_PROF
+#define CPU_BEGIN_PLANE() uint64_t stageStart = tcprof::enabled() ? tcprof::now() : 0
+#define CPU_END_STAGE(field) do { if (stageStart) { \
+    const auto end = tcprof::now(); \
+    scratch->profile->field.add(end - stageStart); \
+    stageStart = end; \
+} } while (false)
+#else
+#define CPU_BEGIN_PLANE() ((void)0)
+#define CPU_END_STAGE(field) ((void)0)
+#endif

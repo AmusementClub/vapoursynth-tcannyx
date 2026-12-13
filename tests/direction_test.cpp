@@ -92,6 +92,23 @@ uint64_t RunDirectionTest() {
         for (int x{ -512 }; x <= 512; x++)
             add(y * 0.5, x * 0.5);
     flush();
+    // Isolate the all-zero shortcut, including every combination of signed zeros.
+    for (int i = 0; i < 16; ++i)
+        add(i & 1 ? -0.0 : 0.0, i & 2 ? -0.0 : 0.0);
+
+    // Probe both sides of the folded guard band without a different lane forcing
+    // the whole vector onto the atan2 fallback. Cover all octants at each slope.
+    for (double scale : { 1e-25, 1.0, 1e25 }) {
+        for (double offset : { -0.00102, -0.001, 0.001, 0.00102 }) {
+            const double minor = scale * std::tan(M_PI / 8) * (1 + offset);
+            for (int i = 0; i < 16; ++i) {
+                const double x = i & 1 ? minor : scale;
+                const double y = i & 1 ? scale : minor;
+                add(i & 2 ? -y : y, i & 4 ? -x : x);
+            }
+        }
+    }
+    flush();
     // Special values, in every pairing.
     const float inf{ std::numeric_limits<float>::infinity() }, nan{ std::numeric_limits<float>::quiet_NaN() };
     const float specials[]{ 0.0f, -0.0f, 1.0f, -1.0f, 1e-30f, 9e-31f, 1e-38f, 1e-45f, -1e-45f, 1e30f, 1.1e30f, 3.4e38f, -3.4e38f,

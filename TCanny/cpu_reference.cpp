@@ -275,7 +275,7 @@ static void detectEdge(float* VS_RESTRICT blur, float* VS_RESTRICT gradient, int
             next2 += (y < height - 3) ? bgStride : -bgStride;
         }
         gradient += bgStride;
-        direction += stride;
+        if (mode == 0) direction += stride;
     }
 }
 
@@ -357,6 +357,7 @@ static void filter_c(const VSFrame* src, VSFrame* dst, const TCannyData* const V
             auto direction{ scratch->direction.get() };
             auto found{ scratch->found.get() };
 
+            CPU_BEGIN_PLANE();
             if (d->radiusH[plane] && d->radiusV[plane])
                 gaussianBlur(srcp, gradient, blur, width, height, stride, bgStride, d->radiusH[plane], d->radiusV[plane],
                              d->weightsH[plane].data(), d->weightsV[plane].data());
@@ -366,13 +367,17 @@ static void filter_c(const VSFrame* src, VSFrame* dst, const TCannyData* const V
                 gaussianBlurV(srcp, blur, width, height, stride, bgStride, d->radiusV[plane], d->weightsV[plane].data());
             else
                 copyPlane(srcp, blur, width, height, stride, bgStride);
+            CPU_END_STAGE(blur);
 
             if (d->mode != -1) {
                 detectEdge(blur, gradient, direction, width, height, stride, bgStride, d->mode, d->op, d->scale);
+                CPU_END_STAGE(gradient);
 
                 if (d->mode == 0) {
                     nonMaximumSuppression(direction, gradient, blur, width, height, stride, bgStride, d->radiusAlign);
+                    CPU_END_STAGE(nms);
                     hysteresis(blur, found, scratch->coordinates, width, height, bgStride, d->t_h, d->t_l);
+                    CPU_END_STAGE(trace);
                 }
             }
 
@@ -382,6 +387,7 @@ static void filter_c(const VSFrame* src, VSFrame* dst, const TCannyData* const V
                 discretizeGM(gradient, dstp, width, height, bgStride, stride, d->peak);
             else
                 discretizeGM<pixel_t, false>(blur, dstp, width, height, bgStride, stride, d->peak);
+            CPU_END_STAGE(output);
         }
     }
 }
@@ -389,8 +395,13 @@ static void filter_c(const VSFrame* src, VSFrame* dst, const TCannyData* const V
 
 namespace {
 // Free list of scratch objects. A frame takes one for its whole duration and puts it back on every exit path, so the
-// list grows to the number of frames that run at once and no frame allocates or zero-fills 25+ MB on its own.
+// list grows to the number of frames that run at once. Each filter has a fixed mode and CPU dispatch.
 struct TCannyCpuPool {
+    explicit TCannyCpuPool(bool useSimd) : simd(useSimd) {}
+    const bool simd;
+#ifdef TCANNY_PROF
+    CpuProfile profile;
+#endif
     std::mutex mutex;
     std::vector<std::unique_ptr<TCannyScratch>> free;
 };
@@ -433,15 +444,37 @@ void ensureBuffer(Ptr &buffer, size_t &capacity, size_t count, size_t alignment)
 }
 } // namespace
 
+#ifdef TCANNY_PROF
+CpuProfile::~CpuProfile() {
+    const auto n = frames.load();
+    if (!n) return;
+    const double total = double(blur.ns + gradient.ns + nms.ns + gradientNms.ns + trace.ns + output.ns);
+    if (!total) return;
+    std::fprintf(stderr, "[TCANNY_PROF cpu] frames=%llu\n", static_cast<unsigned long long>(n));
+    const auto print = [&](const char *name, const tcprof::Acc &acc) {
+        const double ns = acc.ns.load();
+        if (ns) std::fprintf(stderr, "  %-20s  total=%10.2f ms per-frame=%8.4f ms  share=%5.1f%%\n",
+                             name, ns / 1e6, ns / 1e6 / n, 100 * ns / total);
+    };
+    print("blur/copy", blur);
+    print("gradient", gradient);
+    print("NMS", nms);
+    print("gradient+NMS", gradientNms);
+    print("hysteresis", trace);
+    print("output", output);
+}
+#endif
+
 void tcannySetupCpu(TCannyData *d) {
     const int bytesPerSample = d->vi->format.bytesPerSample;
     d->filter = d->opt == 1 ? nullptr : tcannySelectSimd(bytesPerSample, d->opt);
-    if (!d->filter)
+    const bool simd = d->filter != nullptr;
+    if (!simd)
         d->filter = bytesPerSample == 1 ? filter_c<uint8_t> : bytesPerSample == 2 ? filter_c<uint16_t> : filter_c<float>;
     d->alignment = 64;
     const int radius = std::max({d->radiusH[0], d->radiusH[1], d->radiusH[2], d->op == FDOG ? 2 : 1});
     d->radiusAlign = (radius + 15) & ~15;
-    d->cpuPool = new TCannyCpuPool();
+    d->cpuPool = new TCannyCpuPool(simd);
 }
 
 void tcannyDestroyCpuPool(void *pool) noexcept {
@@ -458,47 +491,56 @@ void tcannyProcessCpu(const VSFrame *src, VSFrame *dst, const TCannyData *d, con
         width = std::max(width, static_cast<size_t>(vsapi->getFrameWidth(src, plane)));
     }
     const size_t pitch = stride + d->radiusAlign * 2;
-    ScratchLease lease(*static_cast<TCannyCpuPool *>(d->cpuPool));
+    auto &pool = *static_cast<TCannyCpuPool *>(d->cpuPool);
+    ScratchLease lease(pool);
     TCannyScratch &scratch = *lease.get();
+#ifdef TCANNY_PROF
+    scratch.profile = &pool.profile;
+    if (tcprof::enabled()) ++pool.profile.frames;
+#endif
+    // Gradient starts one row into the allocation. Blur needs only that temporary row.
+    // Fused SIMD NMS cycles three rows, scalar NMS needs a full plane with both halos.
+    const bool edges = d->mode == 0;
+    const size_t rows = d->mode == -1 ? 1 : (edges && pool.simd ? 3 : height);
     ensureBuffer<float>(scratch.blur, scratch.blurCount, pitch * height, d->alignment);
-    ensureBuffer<float>(scratch.gradient, scratch.gradientCount, pitch * (height + 2), d->alignment);
-    // Even non-edge modes advance this pointer in the original SIMD loop.
-    ensureBuffer<int>(scratch.direction, scratch.directionCount, stride * height, d->alignment);
+    ensureBuffer<float>(scratch.gradient, scratch.gradientCount, pitch * (rows + 2), d->alignment);
+    if (edges)
+        ensureBuffer<int>(scratch.direction, scratch.directionCount, stride * (pool.simd ? 3 : height), d->alignment);
     const int radiusV = std::max({d->radiusV[0], d->radiusV[1], d->radiusV[2]});
-    if (d->opt != 1 && d->vi->format.bytesPerSample < 4 && radiusV > 0)
+    if (pool.simd && d->vi->format.bytesPerSample < 4 && radiusV > 0)
         ensureBuffer<float>(scratch.blurRows, scratch.blurRowsCount, tcannyBlurRowsPitch(static_cast<int>(width)) * (radiusV * 2 + 1), d->alignment);
-    if (d->mode == 0 && d->opt != 1)
+    if (edges && pool.simd)
         ensureBuffer<uint8_t>(scratch.edgeMap, scratch.edgeMapCount, tcannyEdgeMapStride(static_cast<int>(width)) * (height + 2), d->alignment);
-    if (!scratch.found || scratch.foundCount < width * height) {
+    if (edges && !pool.simd && (!scratch.found || scratch.foundCount < width * height)) {
         scratch.found.reset(new bool[width * height]);
         scratch.foundCount = width * height;
     }
     // The gradient used to be zeroed for every frame. Output does not depend on the halo (TCANNY_POISON_SCRATCH=2
     // poisons it without changing any result), so it is only cleared when the layout changes, to keep reads defined.
-    if (scratch.gradientPitch != pitch || scratch.gradientRows != height) {
+    if (scratch.gradientPitch != pitch || scratch.gradientRows != rows) {
         std::fill_n(scratch.gradient.get(), scratch.gradientCount, 0.0f);
         scratch.gradientPitch = pitch;
-        scratch.gradientRows = height;
+        scratch.gradientRows = rows;
     }
 #ifdef TCANNY_POISON_SCRATCH
     // Test builds: make any read of stale scratch contents visible. Level 2 also poisons the gradient halo.
     {
         const float nan = std::numeric_limits<float>::quiet_NaN();
         std::fill_n(scratch.blur.get(), pitch * height, nan);
-        std::fill_n(scratch.direction.get(), stride * height, 0x7FFFFFFF);
-        std::fill_n(scratch.found.get(), width * height, true);
+        if (scratch.direction) std::fill_n(scratch.direction.get(), scratch.directionCount, 0x7FFFFFFF);
+        if (scratch.found) std::fill_n(scratch.found.get(), width * height, true);
         if (scratch.edgeMap) std::fill_n(scratch.edgeMap.get(), scratch.edgeMapCount, uint8_t{0xFF});
         if (scratch.blurRows) std::fill_n(scratch.blurRows.get(), scratch.blurRowsCount, nan);
-        for (size_t y = 0; y < height; y++)
+        for (size_t y = 0; y < rows; y++)
             std::fill_n(scratch.gradient.get() + (y + 1) * pitch + d->radiusAlign, stride, nan);
 #if TCANNY_POISON_SCRATCH >= 2
         std::fill_n(scratch.gradient.get(), pitch, nan);
-        for (size_t y = 0; y < height; y++) {
+        for (size_t y = 0; y < rows; y++) {
             float *row = scratch.gradient.get() + (y + 1) * pitch;
             std::fill_n(row, d->radiusAlign, nan);
             std::fill_n(row + d->radiusAlign + stride, d->radiusAlign, nan);
         }
-        std::fill_n(scratch.gradient.get() + (height + 1) * pitch, pitch, nan);
+        std::fill_n(scratch.gradient.get() + (rows + 1) * pitch, pitch, nan);
 #endif
     }
 #endif
