@@ -4,9 +4,10 @@ Vulkan: needs a -Dprofiling=true build (stage debug labels) traced with --trace=
 usage: gpu_stages.py <file.sqlite> [frames]   (frames defaults to the number of final stage executions; planes count once each)"""
 import collections, sqlite3, statistics, sys
 
-CUDA_STAGE = {"tcanny_blur_v": "blur_v", "tcanny_blur_h": "blur_h", "tcanny_kernel": "gradient/store", "tcanny_nms": "nms",
+CUDA_STAGE = {"tcanny_gradient_nms_pack": "grad/nms/pack",
+              "tcanny_blur_v": "blur_v", "tcanny_blur_h": "blur_h", "tcanny_kernel": "gradient/store", "tcanny_nms": "nms",
               "tcanny_pack": "pack", "tcanny_hysteresis": "hysteresis", "tcanny_finalize": "finalize"}
-ORDER = ["blur_v", "blur_h", "gradient", "gradient/store", "store", "nms", "pack", "hysteresis", "finalize"]
+ORDER = ["blur_v", "blur_h", "gradient", "grad/nms/pack", "gradient/store", "store", "nms", "pack", "hysteresis", "finalize"]
 
 
 def vulkan(c):
@@ -42,7 +43,11 @@ def main():
         backend = "vulkan"
     if not rows:
         sys.exit("no labelled stages found (Vulkan needs a -Dprofiling=true build and --trace=vulkan,vulkan-annotations)")
-    frames = int(sys.argv[2]) if len(sys.argv) > 2 else len(rows.get("finalize") or rows.get("store") or rows.get("gradient/store") or rows.get("gradient"))
+    # Blur-only mode writes directly from the last active pass.
+    final_stages = ("finalize", "store", "gradient/store", "gradient", "blur_h", "blur_v")
+    frames = int(sys.argv[2]) if len(sys.argv) > 2 else next((len(rows[k]) for k in final_stages if rows.get(k)), 0)
+    if frames <= 0:
+        sys.exit("no final stage found, specify a positive frame count")
     print(f"{sys.argv[1].split('/')[-1]}  backend={backend}  frames={frames}")
     print(f"  {'stage':<15}{'n/frame':>9}{'median us':>11}{'us/frame':>10}{'share':>8}")
     total = sum(sum(v) for v in rows.values()) / frames

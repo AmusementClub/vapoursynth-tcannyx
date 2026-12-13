@@ -44,46 +44,40 @@ __device__ __forceinline__ void storeConstant(float *p, bool on, int) { *p = on 
 __device__ __forceinline__ void storeConstant(unsigned char *p, bool on, int peak) { *p = on ? static_cast<unsigned char>(peak) : 0; }
 __device__ __forceinline__ void storeConstant(unsigned short *p, bool on, int peak) { *p = on ? static_cast<unsigned short>(peak) : 0; }
 
-template <typename S>
-__global__ void tcanny_blur_h(const S *src, float *dst, int width, int height, int srcStride, int dstStride, int radius, const float *weights) {
+template <typename S, typename D>
+__global__ void tcanny_blur_h(const S *src, D *dst, int width, int height, int srcStride, int dstStride, int radius, const float *weights, int peak = 0) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
     float sum = 0.0f;
     for (int dx = -radius; dx <= radius; ++dx)
         sum += static_cast<float>(src[static_cast<size_t>(y) * srcStride + mirror_coord(x + dx, width)]) * weights[dx + radius];
-    dst[static_cast<size_t>(y) * dstStride + x] = sum;
+    storeSample(&dst[static_cast<size_t>(y) * dstStride + x], sum, -1, peak);
 }
 
-template <typename S>
-__global__ void tcanny_blur_v(const S *src, float *dst, int width, int height, int srcStride, int dstStride, int radius, const float *weights) {
+template <typename S, typename D>
+__global__ void tcanny_blur_v(const S *src, D *dst, int width, int height, int srcStride, int dstStride, int radius, const float *weights, int peak = 0) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
     float sum = 0.0f;
     for (int dy = -radius; dy <= radius; ++dy)
         sum += static_cast<float>(src[static_cast<size_t>(mirror_coord(y + dy, height)) * srcStride + x]) * weights[dy + radius];
-    dst[static_cast<size_t>(y) * dstStride + x] = sum;
+    storeSample(&dst[static_cast<size_t>(y) * dstStride + x], sum, -1, peak);
 }
 
-// Modes -1 and 1 write the result to dst. Mode 0 evaluates the gradient once per pixel: the magnitude goes to `magnitude`
-// (row stride magnitudeStride) and the direction bin (0..3, as a float) to dst; tcanny_nms resolves them next.
-template <typename T>
-__global__ void tcanny_kernel(const T *src, T *dst, float *state, const float *blur, float *magnitude, int width, int height, int srcStride, int dstStride,
-                              int stateStride, int blurStride, int magnitudeStride, int mode, int op, float scale, int peak) {
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= width || y >= height) return;
+template <typename T, bool direct = false>
+__device__ __forceinline__ float mag_at(const T *src, const float *blur, int width, int height, int srcStride,
+                                        int blurStride, int op, float scale, int x, int y, float &gx, float &gy) {
     const auto raw = [&](int sx, int sy) { sx = mirror_coord(sx, width); sy = mirror_coord(sy, height); return static_cast<float>(src[sy * srcStride + sx]); };
     const auto sample = [&](int sx, int sy) {
         sx = mirror_coord(sx, width); sy = mirror_coord(sy, height);
+        if constexpr (direct) return static_cast<float>(src[sy * srcStride + sx]);
         return blur ? blur[sy * blurStride + sx] : raw(sx, sy);
     };
     const float c1 = sample(x - 1, y - 1), c2 = sample(x, y - 1), c3 = sample(x + 1, y - 1);
-    const float c4 = sample(x - 1, y), c5 = sample(x, y), c6 = sample(x + 1, y);
+    const float c4 = sample(x - 1, y), c6 = sample(x + 1, y);
     const float c7 = sample(x - 1, y + 1), c8 = sample(x, y + 1), c9 = sample(x + 1, y + 1);
-    if (mode == -1) { storeSample(&dst[y * dstStride + x], c5, mode, peak); return; }
-    float gx, gy;
     if (op == TRITICAL) { gx = c6 - c4; gy = c2 - c8; }
     else if (op == SOBEL) { gx = c3 + 2.0f * c6 + c9 - c1 - 2.0f * c4 - c7; gy = c1 + 2.0f * c2 + c3 - c7 - 2.0f * c8 - c9; }
     else if (op == SCHARR) { gx = 3.0f*c3 + 10.0f*c6 + 3.0f*c9 - 3.0f*c1 - 10.0f*c4 - 3.0f*c7; gy = 3.0f*c1 + 10.0f*c2 + 3.0f*c3 - 3.0f*c7 - 10.0f*c8 - 3.0f*c9; }
@@ -114,55 +108,59 @@ __global__ void tcanny_kernel(const T *src, T *dst, float *state, const float *b
     float value;
     if (op == KIRSCH) value = fabsf(gx) * scale;
     else { gx *= scale; gy *= scale; value = sqrtf(gx * gx + gy * gy); }
-    if (mode == 0) {
-        float angle = atan2f(gy, gx);
-        if (angle < 0.0f) angle += 3.14159265358979323846f;
-        const int direction = static_cast<int>(angle * 4.0f * 0.318309886183790671538f + 0.5f) & 3;
-        magnitude[static_cast<size_t>(y) * magnitudeStride + x] = value;
-        state[y * stateStride + x] = static_cast<float>(direction);
-        return;
-    }
-    storeSample(&dst[y * dstStride + x], value, mode, peak);
+    return value;
 }
 
-// Non-maximum suppression on the stored magnitudes: dst holds the direction bin on entry and the state (1.0 strong,
-// 0.5 weak, 0.0 none) on exit. A pixel reads and writes only its own dst element.
-__global__ void tcanny_nms(float *dst, const float *magnitude, int width, int height, int dstStride, int magnitudeStride, float highThreshold,
-                           float lowThreshold) {
+// Each warp owns one 32-pixel word. Recompute the one-pixel halo instead of
+// materializing magnitude and direction planes. Padding lanes mirror for NMS,
+// participate in both ballots, and never seed edges outside the image.
+template <typename T>
+__global__ void tcanny_gradient_nms_pack(const T *src, const float *blur, int width, int height, int srcStride, int blurStride,
+                                         int op, float scale, unsigned *cand, unsigned *strong, int wordsPerRow,
+                                         float highThreshold, float lowThreshold) {
+    __shared__ float mags[34 * 10];
+    const int ox = blockIdx.x * 32, oy = blockIdx.y * 8;
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int x = ox + tx, y = oy + ty;
+    const int index = (ty + 1) * 34 + tx + 1;
+    const int lane = ty * 32 + tx;
+    float gx, gy;
+    float value = mag_at(src, blur, width, height, srcStride, blurStride, op, scale,
+                         mirror_coord(x, width), mirror_coord(y, height), gx, gy);
+    mags[index] = value;
+    float angle = atan2f(gy, gx);
+    if (angle < 0.0f) angle += 3.14159265358979323846f;
+    const int direction = static_cast<int>(angle * 4.0f * 0.318309886183790671538f + 0.5f) & 3;
+    // 68 entries in the top and bottom rows, then 16 on the two sides.
+    if (lane < 84) {
+        const int ix = lane < 68 ? lane % 34 : (lane % 2) * 33;
+        const int iy = lane < 68 ? (lane / 34) * 9 : (lane - 68) / 2 + 1;
+        mags[iy * 34 + ix] = mag_at(src, blur, width, height, srcStride, blurStride, op, scale,
+                                    mirror_coord(ox + ix - 1, width), mirror_coord(oy + iy - 1, height), gx, gy);
+    }
+    __syncthreads();
+    const int offset = direction == 0 ? 1 : direction == 1 ? -33 : direction == 2 ? -34 : -35;
+    const bool keep = x < width && y < height && value >= mags[index + offset] && value >= mags[index - offset];
+    const unsigned edges = __ballot_sync(0xffffffffu, keep && value >= highThreshold);
+    const unsigned candidates = __ballot_sync(0xffffffffu, keep && value >= lowThreshold);
+    if (tx == 0 && y < height) {
+        const size_t word = static_cast<size_t>(y) * wordsPerRow + blockIdx.x;
+        cand[word] = candidates | edges;
+        strong[word] = edges;
+    }
+}
+
+// Unblurred copy or gradient-only output.
+template <typename S, typename D>
+__global__ void tcanny_kernel(const S *src, D *dst, int width, int height, int srcStride,
+                              int dstStride, int mode, int op, float scale, int peak) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
-    const int direction = static_cast<int>(dst[y * dstStride + x]);
-    const int dx = direction == 0 ? 1 : direction == 1 ? 1 : direction == 2 ? 0 : -1;
-    const int dy = direction == 0 ? 0 : direction == 1 ? -1 : direction == 2 ? -1 : -1;
-    const float value = magnitude[static_cast<size_t>(y) * magnitudeStride + x];
-    const float n1 = magnitude[static_cast<size_t>(mirror_coord(y + dy, height)) * magnitudeStride + mirror_coord(x + dx, width)];
-    const float n2 = magnitude[static_cast<size_t>(mirror_coord(y - dy, height)) * magnitudeStride + mirror_coord(x - dx, width)];
-    float state = 0.0f;
-    if (value >= n1 && value >= n2 && value >= highThreshold) state = 1.0f;
-    else if (value >= n1 && value >= n2 && value >= lowThreshold) state = 0.5f;
-    dst[y * dstStride + x] = state;
-}
-
-// Hysteresis on bitplanes, mirroring the Vulkan shaders (TCanny/shaders/tcanny_pack.comp.glsl,
-// tcanny_hysteresis_tile.comp.glsl and tcanny_hysteresis.comp.glsl, the last one only the final write); keep the two textually close so that a fix in one ports to the other.
-// In mode 0 tcanny_kernel leaves a per-pixel state in a float plane (the destination itself for float input, the slot's
-// `stateBuf` for integer input): 1.0 strong, 0.5 weak, 0.0 none.
-
-// Packs the states into two bitplanes, one bit per pixel (bit i of word wx is pixel x = wx * 32 + i): `cand` (any
-// state) and `strong`. One warp per word: lane i looks at pixel wx * 32 + i and the ballots are the words. Every lane
-// takes part in the ballots (pixels outside the plane count as 0), so bits at x >= width stay 0.
-__global__ void tcanny_pack(const float *image, int width, int height, int stride, unsigned *cand, unsigned *strong, int wordsPerRow) {
-    const int wx = blockIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    const int x = wx * 32 + threadIdx.x;
-    const float value = (x < width && y < height) ? image[static_cast<size_t>(y) * stride + x] : 0.0f;
-    const unsigned c = __ballot_sync(0xffffffffu, value != 0.0f);
-    const unsigned s = __ballot_sync(0xffffffffu, value >= 1.0f);
-    if (threadIdx.x == 0 && y < height) {
-        cand[static_cast<size_t>(y) * wordsPerRow + wx] = c;
-        strong[static_cast<size_t>(y) * wordsPerRow + wx] = s;
-    }
+    float gx, gy;
+    const float value = mode == -1 ? static_cast<float>(src[static_cast<size_t>(y) * srcStride + x])
+                                   : mag_at<S, true>(src, nullptr, width, height, srcStride, 0, op, scale, x, y, gx, gy);
+    storeSample(&dst[static_cast<size_t>(y) * dstStride + x], value, mode, peak);
 }
 
 // Promotion pass (mirror of tcanny_hysteresis_tile.comp.glsl). Promote every candidate bit with a strong bit among its 8
@@ -192,6 +190,11 @@ __global__ void tcanny_hysteresis_tile(const unsigned *cand, volatile unsigned *
         }
         s[i] = sv; e[i] = ev; c[i] = cv;
     }
+    // No weak bits left in this tile. Its strong bits remain visible to neighbours.
+    unsigned pending = 0;
+#pragma unroll
+    for (int i = 1; i <= kTileRows; ++i) pending |= c[i] & ~s[i];
+    if (!pending) return;
     unsigned dirty = 0u;
     unsigned progress = 0u;
     for (int pair = 0; pair < kMaxPairs; ++pair) {
@@ -464,7 +467,6 @@ constexpr uint32_t forcedBatch() { return 0; }
 struct CudaSlot {
     cudaStream_t stream = nullptr;
     void *bufferV = nullptr, *bufferH = nullptr;
-    void *stateBuf = nullptr; // float state plane of mode 0 for integer formats (the destination cannot hold it)
     int *changed = nullptr;
     int *hostFlag = nullptr; // pinned
     unsigned *cand = nullptr, *strong = nullptr; // hysteresis bitplanes (mode 0)
@@ -477,11 +479,10 @@ struct CudaSlot {
         if (changed) cudaFree(changed);
         if (strong) cudaFree(strong);
         if (cand) cudaFree(cand);
-        if (stateBuf) cudaFree(stateBuf);
         if (bufferH) cudaFree(bufferH);
         if (bufferV) cudaFree(bufferV);
         if (stream) cudaStreamDestroy(stream);
-        stream = nullptr; bufferV = bufferH = stateBuf = nullptr; changed = nullptr; hostFlag = nullptr; cand = strong = nullptr; ready = false;
+        stream = nullptr; bufferV = bufferH = nullptr; changed = nullptr; hostFlag = nullptr; cand = strong = nullptr; ready = false;
     }
 };
 
@@ -503,7 +504,6 @@ struct CudaState {
     std::atomic<int> resolvedDevice{-1};
     size_t maxWidth = 0, maxHeight = 0;
     bool needBits = false;
-    bool needState = false; // mode 0 on an integer format
     bool needV = false, needH = false; // which blur temporaries any processed plane touches
     std::atomic<size_t> pitchBytes{0};
     std::shared_ptr<ImportCache> imports; // set by ensureInit, shared with the other instances on this core and device
@@ -549,11 +549,8 @@ bool ensureInit(CudaState &state, const TCannyData *data, VSCore *core, int devi
         state.weights = device_weights;
     }
     state.needBits = data->mode == 0;
-    state.needState = data->mode == 0 && data->vi->format.sampleType == stInteger;
-    // Mode 0 keeps the magnitudes in the temporary the blur did not end in: always the horizontal one when nothing is
-    // blurred, otherwise both are in play. Modes +-1 only need the temporaries a blur writes.
-    state.needV = anyV || (data->mode == 0 && anyH);
-    state.needH = anyH || data->mode == 0;
+    state.needV = anyV && (data->mode != -1 || anyH);
+    state.needH = anyH && data->mode != -1;
     state.imports = sharedImportCache(core, device);
     state.device = device;
     state.initialized = true;
@@ -567,10 +564,8 @@ bool initSlot(CudaState &state, CudaSlot &slot, std::string &error) {
         size_t pitchV = 0, pitchH = 0;
         if (state.needV && !cudaCheck(cudaMallocPitch(&slot.bufferV, &pitchV, state.maxWidth * sizeof(float), state.maxHeight), "cudaMallocPitch(vertical)", error)) { slot.bufferV = nullptr; slot.release(); return false; }
         if (state.needH && !cudaCheck(cudaMallocPitch(&slot.bufferH, &pitchH, state.maxWidth * sizeof(float), state.maxHeight), "cudaMallocPitch(horizontal)", error)) { slot.bufferH = nullptr; slot.release(); return false; }
-        size_t pitchS = 0;
-        if (state.needState && !cudaCheck(cudaMallocPitch(&slot.stateBuf, &pitchS, state.maxWidth * sizeof(float), state.maxHeight), "cudaMallocPitch(state)", error)) { slot.stateBuf = nullptr; slot.release(); return false; }
         if (state.needV && state.needH && pitchV != pitchH) { error = "inconsistent pitches"; slot.release(); return false; }
-        state.pitchBytes.store(state.needV ? pitchV : state.needH ? pitchH : pitchS); // identical for every slot: same call, same arguments
+        state.pitchBytes.store(state.needV ? pitchV : pitchH); // identical for every slot: same call, same arguments
     }
     if (state.needBits) {
         const size_t words = ((state.maxWidth + 31) / 32) * state.maxHeight;
@@ -689,11 +684,28 @@ bool processPlaneAs(const VSVULKANAPI *vk, const VSAPI *vsapi, CudaState &state,
     const void *source = input;
     int sourceStride = stride;
     const int temporaryStride = static_cast<int>(state.pitchBytes.load() / sizeof(float));
+    // The last active pass can convert directly to the destination in blur-only mode.
+    if (data->mode == -1 && radiusV > 0 && radiusH == 0) {
+        tcprof::Timer t(g_prof.launches);
+        tcanny_blur_v<<<grid, block, 0, stream>>>(input, output, width, height, stride, dstStride, radiusV,
+                                                  state.weights + state.offsetV[plane], data->peak);
+        return cudaCheck(cudaGetLastError(), "vertical blur output", error);
+    }
     if (radiusV > 0) {
         tcanny_blur_v<<<grid, block, 0, stream>>>(static_cast<const T *>(source), static_cast<float *>(slot.bufferV), width, height, sourceStride, temporaryStride,
                                                   radiusV, state.weights + state.offsetV[plane]);
         source = slot.bufferV;
         sourceStride = temporaryStride;
+    }
+    if (data->mode == -1 && radiusH > 0) {
+        tcprof::Timer t(g_prof.launches);
+        const float *weights = state.weights + state.offsetH[plane];
+        if (radiusV > 0)
+            tcanny_blur_h<<<grid, block, 0, stream>>>(static_cast<const float *>(source), output, width, height,
+                                                      sourceStride, dstStride, radiusH, weights, data->peak);
+        else
+            tcanny_blur_h<<<grid, block, 0, stream>>>(input, output, width, height, stride, dstStride, radiusH, weights, data->peak);
+        return cudaCheck(cudaGetLastError(), "horizontal blur output", error);
     }
     if (radiusH > 0) {
         // After the vertical pass the source is the float temporary, otherwise the typed input.
@@ -707,28 +719,26 @@ bool processPlaneAs(const VSVULKANAPI *vk, const VSAPI *vsapi, CudaState &state,
         sourceStride = temporaryStride;
     }
     const bool blurred = source != static_cast<const void *>(input);
-    // Mode 0 keeps a float state plane: the destination itself for float input, the slot's state buffer for integers.
-    float *stateOut = std::is_same<T, float>::value ? reinterpret_cast<float *>(output) : static_cast<float *>(slot.stateBuf);
-    const int stateStride = std::is_same<T, float>::value ? dstStride : temporaryStride;
-    // Mode 0 stores the gradient magnitudes in whichever blur temporary is not the kernel's input.
-    float *magnitude = static_cast<float *>(source == slot.bufferH ? slot.bufferV : slot.bufferH);
+    const float *blur = blurred ? static_cast<const float *>(source) : nullptr;
+    const int wordsPerRow = (width + 31) / 32;
     {
         tcprof::Timer t(g_prof.launches);
-        tcanny_kernel<T><<<grid, block, 0, stream>>>(
-            input, output, stateOut, blurred ? static_cast<const float *>(source) : nullptr, magnitude, width, height, stride, dstStride, stateStride,
-            blurred ? sourceStride : 0, temporaryStride, data->mode, data->op, data->scale, data->peak);
-        if (!cudaCheck(cudaGetLastError(), "tcanny CUDA launch", error)) return false;
         if (data->mode == 0) {
-            tcanny_nms<<<grid, block, 0, stream>>>(stateOut, magnitude, width, height, stateStride, temporaryStride, data->t_h, data->t_l);
-            if (!cudaCheck(cudaGetLastError(), "tcanny NMS launch", error)) return false;
+            tcanny_gradient_nms_pack<<<dim3(wordsPerRow, (height + 7) / 8), dim3(32, 8), 0, stream>>>(
+                input, blur, width, height, stride, sourceStride, data->op, data->scale,
+                slot.cand, slot.strong, wordsPerRow, data->t_h, data->t_l);
+        } else if (blur) {
+            tcanny_kernel<<<grid, block, 0, stream>>>(blur, output, width, height, sourceStride, dstStride,
+                                                      data->mode, data->op, data->scale, data->peak);
+        } else {
+            tcanny_kernel<<<grid, block, 0, stream>>>(input, output, width, height, stride, dstStride,
+                                                      data->mode, data->op, data->scale, data->peak);
         }
+        if (!cudaCheck(cudaGetLastError(), "tcanny CUDA launch", error)) return false;
     }
 
     if (data->mode == 0) {
         tcprof::Timer hystTimer(g_prof.hysteresis);
-        const int wordsPerRow = (width + 31) / 32;
-        tcanny_pack<<<dim3(wordsPerRow, (height + 7) / 8, 1), dim3(32, 8, 1), 0, stream>>>(stateOut, width, height, stateStride, slot.cand, slot.strong, wordsPerRow);
-        if (!cudaCheck(cudaGetLastError(), "tcanny pack launch", error)) return false;
         // Iterate promotion passes to the fixed point: a weak chain may be arbitrarily long, so no fixed pass count is
         // sufficient. The first batch is sized from the depths of recent frames (hysteresis_schedule.h), so most frames
         // need one round trip; later batches double. A batch whose flag is below its pass count ended on an idle pass.
