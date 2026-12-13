@@ -105,22 +105,30 @@ HWY_INLINE VI directionBin(VF gy, VF gx) {
     constexpr double tanPiOver8 = 0.41421356237309504880;
     constexpr double margin = 0.00101;
     const VF ax = hn::Abs(gx), ay = hn::Abs(gy);
-    const VF sum = ax + ay;
+    const VF sum = hn::Add(ax, ay);
     const MF zero = hn::Eq(sum, hn::Zero(df));
     if (hn::AllTrue(df, zero)) return hn::Zero(di);
 
     const VF major = hn::Max(ax, ay), minor = hn::Min(ax, ay);
     const VF diff = hn::MulSub(major, k(static_cast<float>(tanPiOver8)), minor);
-    const MF safe = hn::Gt(hn::Abs(diff), major * k(static_cast<float>(tanPiOver8 * margin)));
+    const MF safe = hn::Gt(hn::Abs(diff), hn::Mul(major, k(static_cast<float>(tanPiOver8 * margin))));
     const MF normal = hn::And(hn::Ge(sum, k(1e-30f)), hn::Le(sum, k(1e30f)));
     if (!hn::AllTrue(df, hn::Or(zero, hn::And(normal, safe))))
         return directionBinExact(gy, gx);
 
+#if HWY_TARGET == HWY_SVE2_128
+    const auto pg = svptrue_b32();
+    const auto diagonal = svcmplt_n_f32(pg, diff, 0.0f);
+    const auto signs = hn::BitCast(di, hn::Xor(gx, gy));
+    const auto high = svsel_b(diagonal, svcmplt_n_s32(pg, signs, 0), svcmpgt_f32(pg, ay, ax));
+    return svadd_n_s32_m(high, svdup_n_s32_z(diagonal, 1), 2);
+#else
     const VI straight = hn::IfThenElseZero(hn::RebindMask(di, hn::Gt(ay, ax)), hn::Set(di, 2));
     // For diagonals the sign XOR supplies bit 1 of the bin (same sign 1, opposite 3).
     const VI signs = hn::BitCast(di, hn::Xor(gx, gy));
     const VI diag = hn::Or(hn::Set(di, 1), hn::And(hn::ShiftRight<30>(signs), hn::Set(di, 2)));
     return hn::IfThenElse(hn::RebindMask(di, hn::Lt(diff, hn::Zero(df))), diag, straight);
+#endif
 }
 
 }  // namespace HWY_NAMESPACE
