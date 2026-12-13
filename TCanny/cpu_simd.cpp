@@ -34,29 +34,16 @@ HWY_INLINE VF loadPixels(const pixel_t* p) {
     }
 }
 
-// Stores into the scratch planes, which the next stage reads back. Upstream uses non-temporal stores; the choice does
-// not change any value. Measured 2026-11-15: cached stores are 2-10% faster at 1 thread (C4 and 5950X) but 3-28%
-// slower at 16 threads on the 5950X, where bandwidth decides, so non-temporal stays the default.
-#ifndef TCANNY_NT_SCRATCH
-#define TCANNY_NT_SCRATCH 1
-#endif
-template<class D>
-HWY_INLINE void storeScratch(hn::VFromD<D> v, D d, hn::TFromD<D>* p) {
-#if TCANNY_NT_SCRATCH
-    hn::Stream(v, d, p);
+// Four-way unrolling and immediate row consumption make the two-pass integer ring
+// worthwhile on AVX-512 (Emerald Rapids and Cascade Lake). The vertical-only
+// kernel is not unrolled and regressed at small radii. Keep its previous policy.
+template<typename pixel_t, bool horizontal>
+constexpr bool kBlurRing = !std::is_same_v<pixel_t, float> &&
+#ifdef TCANNY_BLUR_RING
+    TCANNY_BLUR_RING;
 #else
-    hn::Store(v, d, p);
+    (HWY_TARGET == HWY_SSE2 || HWY_TARGET == HWY_AVX2 || (horizontal && HWY_TARGET == HWY_AVX3));
 #endif
-}
-
-// Converting integer rows once (below) pays where converting per tap costs more than reading 4x the bytes. Measured
-// 2026-11-15, 8-bit, 1 thread: Zen 3 SSE2 -14%, AVX2 -4% (16 threads: within noise); Emerald Rapids AVX2 -2..-6%, but
-// AVX-512 +1..+10% and Apple M4 NEON +8..+10%. So SSE2 and AVX2 only; TCANNY_BLUR_RING=0/1 overrides.
-#ifndef TCANNY_BLUR_RING
-#define TCANNY_BLUR_RING (HWY_TARGET == HWY_SSE2 || HWY_TARGET == HWY_AVX2)
-#endif
-template<typename pixel_t>
-constexpr bool kBlurRing{ TCANNY_BLUR_RING && !std::is_same_v<pixel_t, float> };
 
 // Upstream's vertical blur window: the source row of every tap for the current output row, reflected at the top and the
 // bottom (upstream walks row pointers; these are the same rows as indices). Integer rows are converted to float once,
@@ -110,24 +97,7 @@ private:
     size_t ringPitch_;
 };
 
-// Ring rows are read back at once: plain stores. Planes go through storeScratch (non-temporal, as upstream).
-template<bool kRing, class D>
-HWY_INLINE void storeRow(hn::VFromD<D> v, D d, hn::TFromD<D>* p) {
-    if constexpr (kRing)
-        hn::Store(v, d, p);
-    else
-        storeScratch(v, d, p);
-}
-
-struct BlurPlane {
-    static constexpr bool rolling = false;
-    float* base;
-    ptrdiff_t pitch;
-
-    float* row(int y) const noexcept { return base + pitch * y; }
-    void complete(int) const noexcept {}
-};
-
+// Blur and gradient rows are now consumed immediately in every SIMD mode.
 template<typename pixel_t, class Output>
 static void gaussianBlur(const pixel_t* __srcp, float* temp, Output& out, const int width, const int height,
                          const ptrdiff_t srcStride, const int radiusH, const int radiusV,
@@ -165,7 +135,7 @@ static void gaussianBlur(const pixel_t* __srcp, float* temp, Output& out, const 
             for (auto v{ -radiusH }; v <= radiusH; v++)
                 sum = hn::MulAdd(hn::LoadU(df, temp + x + v), hn::Set(df, weightsH[v]), sum);
 
-            storeRow<Output::rolling>(sum, df, dstp + x);
+            hn::Store(sum, df, dstp + x);
         }
 
         for (auto i{ 0 }; i < diameter - 1; i++)
@@ -231,10 +201,10 @@ static void gaussianBlurRing(const pixel_t* srcp, float* temp, Output& out, cons
                 s2 = hn::MulAdd(hn::LoadU(df, row + 2 * step), weight, s2);
                 s3 = hn::MulAdd(hn::LoadU(df, row + 3 * step), weight, s3);
             }
-            storeRow<Output::rolling>(s0, df, dstp + x);
-            storeRow<Output::rolling>(s1, df, dstp + x + step);
-            storeRow<Output::rolling>(s2, df, dstp + x + 2 * step);
-            storeRow<Output::rolling>(s3, df, dstp + x + 3 * step);
+            hn::Store(s0, df, dstp + x);
+            hn::Store(s1, df, dstp + x + step);
+            hn::Store(s2, df, dstp + x + 2 * step);
+            hn::Store(s3, df, dstp + x + 3 * step);
         }
         for (; x < width; x += step) {
             auto sum{ hn::Zero(df) };
@@ -242,7 +212,7 @@ static void gaussianBlurRing(const pixel_t* srcp, float* temp, Output& out, cons
             for (auto v{ -radiusH }; v <= radiusH; v++)
                 sum = hn::MulAdd(hn::LoadU(df, temp + x + v), hn::Set(df, weightsH[v]), sum);
 
-            storeRow<Output::rolling>(sum, df, dstp + x);
+            hn::Store(sum, df, dstp + x);
         }
 
         window.advance(y);
@@ -268,7 +238,7 @@ static void gaussianBlurVRing(const pixel_t* srcp, Output& out, const int width,
             for (auto v{ 0 }; v < diameter; v++)
                 sum = hn::MulAdd(hn::LoadU(df, taps[v] + x), hn::Set(df, weights[v]), sum);
 
-            storeRow<Output::rolling>(sum, df, dstp + x);
+            hn::Store(sum, df, dstp + x);
         }
         window.advance(y);
         out.complete(y);
@@ -298,7 +268,7 @@ static void gaussianBlurH(const pixel_t* _srcp, float* temp, Output& out, const 
             for (auto v{ -radius }; v <= radius; v++)
                 sum = hn::MulAdd(hn::LoadU(df, temp + x + v), hn::Set(df, weights[v]), sum);
 
-            storeRow<Output::rolling>(sum, df, dstp + x);
+            hn::Store(sum, df, dstp + x);
         }
 
         _srcp += srcStride;
@@ -326,7 +296,7 @@ static void gaussianBlurV(const pixel_t* __srcp, Output& out, const int width, c
             for (auto v{ 0 }; v < diameter; v++)
                 sum = hn::MulAdd(loadPixels(_srcp[v] + x), hn::Set(df, weights[v]), sum);
 
-            storeRow<Output::rolling>(sum, df, dstp + x);
+            hn::Store(sum, df, dstp + x);
         }
 
         for (auto i{ 0 }; i < diameter - 1; i++)
@@ -344,7 +314,7 @@ static void copyPlane(const pixel_t* srcp, Output& out, const int width, const i
     for (auto y{ 0 }; y < height; y++) {
         float* dstp = out.row(y);
         for (auto x{ 0 }; x < width; x += step)
-            storeRow<Output::rolling>(loadPixels(srcp + x), df, dstp + x);
+            hn::Store(loadPixels(srcp + x), df, dstp + x);
 
         srcp += srcStride;
         out.complete(y);
@@ -352,7 +322,6 @@ static void copyPlane(const pixel_t* srcp, Output& out, const int width, const i
 }
 
 // One row of upstream's detectEdge: gradient magnitude, and the direction bin when `direction` is not null (mode 0).
-template<bool kRing>
 HWY_INLINE void edgeRow(const float* prev2, const float* prev, const float* cur, const float* next, const float* next2,
                         float* gradient, int* direction, const int width, const int op, const float scale) {
     const DF df;
@@ -403,7 +372,7 @@ HWY_INLINE void edgeRow(const float* prev2, const float* prev, const float* cur,
                 auto g8{ hn::MulSub(k(5.0f), c2 + c3 + c6, k(3.0f) * (c1 + c4 + c7 + c8 + c9)) };
                 auto g{ hn::Max(hn::Max(hn::Max(hn::Abs(g1), hn::Abs(g2)), hn::Max(hn::Abs(g3), hn::Abs(g4))),
                                 hn::Max(hn::Max(hn::Abs(g5), hn::Abs(g6)), hn::Max(hn::Abs(g7), hn::Abs(g8)))) };
-                storeRow<kRing>(g * k(scale), df, gradient + x);
+                hn::Store(g * k(scale), df, gradient + x);
                 break;
             }
         } else {
@@ -441,67 +410,11 @@ HWY_INLINE void edgeRow(const float* prev2, const float* prev, const float* cur,
         if (op != KIRSCH) {
             gx = gx * k(scale);
             gy = gy * k(scale);
-            storeRow<kRing>(hn::Sqrt(hn::MulAdd(gx, gx, gy * gy)), df, gradient + x);
+            hn::Store(hn::Sqrt(hn::MulAdd(gx, gx, gy * gy)), df, gradient + x);
         }
 
         if (direction)
-            storeRow<kRing>(directionBin(gy, gx), di, direction + x);
-    }
-}
-
-// Upstream's row walk over the blur plane: mirrors the halo of the rows it reads and reflects at the bottom.
-struct BlurRows {
-    float *prev2, *prev, *cur, *next, *next2;
-    int width, height, op;
-    ptrdiff_t bgStride;
-
-    BlurRows(float* blur, int w, int h, ptrdiff_t pitch, int o) noexcept
-        : prev2{ blur + pitch * 2 }, prev{ blur + pitch }, cur{ blur }, next{ blur + pitch }, next2{ blur + pitch * 2 },
-          width{ w }, height{ h }, op{ o }, bgStride{ pitch } {
-        cur[-1] = cur[1];
-        cur[width] = cur[width - 2];
-        if (op == FDOG) {
-            cur[-2] = cur[2];
-            cur[width + 1] = cur[width - 3];
-        }
-    }
-
-    void mirror() noexcept {  // before computing a row
-        next[-1] = next[1];
-        next[width] = next[width - 2];
-        if (op == FDOG) {
-            next[-2] = next[2];
-            next[width + 1] = next[width - 3];
-
-            next2[-1] = next2[1];
-            next2[-2] = next2[2];
-            next2[width] = next2[width - 2];
-            next2[width + 1] = next2[width - 3];
-        }
-    }
-
-    void advance(int y) noexcept {  // after computing row y
-        prev2 = prev;
-        prev = cur;
-        cur = next;
-        if (op != FDOG) {
-            next += (y < height - 2) ? bgStride : -bgStride;
-        } else {
-            next = next2;
-            next2 += (y < height - 3) ? bgStride : -bgStride;
-        }
-    }
-};
-
-// Mode 1: the gradient plane.
-static void detectEdge(float* blur, float* gradient, const int width, const int height, const ptrdiff_t bgStride, const int op,
-                       const float scale) noexcept {
-    BlurRows rows{ blur, width, height, bgStride, op };
-    for (auto y{ 0 }; y < height; y++) {
-        rows.mirror();
-        edgeRow<false>(rows.prev2, rows.prev, rows.cur, rows.next, rows.next2, gradient, nullptr, width, op, scale);
-        rows.advance(y);
-        gradient += bgStride;
+            hn::Store(directionBin(gy, gx), di, direction + x);
     }
 }
 
@@ -550,42 +463,68 @@ HWY_INLINE void nmsRow(const int* _direction, const float* up, const float* row,
     std::fill(mapRow + 1 + width, mapRow + mapStride, uint8_t{ 0 });  // also clears what the last vector wrote past the row
 }
 
-// Consume a blur row as soon as its last neighbour arrives. Only the byte map survives
-// the plane, so hysteresis can still follow arbitrarily long paths across row boundaries.
-struct RollingCanny {
-    static constexpr bool rolling = true;
-    float *blur, *gradient;
-    int* direction;
-    uint8_t* map;
+// A depth of one emits each blurred row immediately. Gradient operators wait for
+// the last neighbour, reflecting logical image coordinates before mapping to slots.
+struct BlurWindow {
+    float* blur;
     int width, height;
-    ptrdiff_t stride, pitch;
-    size_t mapStride;
+    ptrdiff_t pitch;
     const TCannyData* d;
     int depth;
+
+    float* row(int y) const noexcept { return blur + pitch * (y % depth); }
+
+    float* mirrored(int y) const noexcept {
+        if (y < 0) return row(-y);
+        if (y >= height) return row(height - 2 - (y - height));
+        return row(y);
+    }
+
+    void gradientRow(int y, float* gy, int* bins) const noexcept {
+        const int op = d->op;
+        const float* prev = mirrored(y - 1);
+        const float* next = mirrored(y + 1);
+        if (op == PREWITT)
+            edgeRow(nullptr, prev, row(y), next, nullptr, gy, bins, width, PREWITT, d->scale);
+        else
+            edgeRow(op == FDOG ? mirrored(y - 2) : nullptr, prev, row(y), next,
+                    op == FDOG ? mirrored(y + 2) : nullptr, gy, bins, width, op, d->scale);
+    }
+
+    template<class Emit>
+    void consume(int y, Emit emit) const noexcept {
+        float* line = row(y);
+        const int radius = depth / 2;
+        for (int i = 1; i <= radius; ++i) {
+            line[-i] = line[i];
+            line[width - 1 + i] = line[width - 1 - i];
+        }
+        if (y >= radius)
+            emit(y - radius);
+        if (y == height - 1)
+            for (int i = height - radius; i < height; ++i)
+                emit(i);
+    }
+};
+
+// Only the byte map survives the plane, so hysteresis can still follow arbitrarily
+// long paths across row boundaries.
+struct RollingCanny : BlurWindow {
+    float* gradient;
+    int* direction;
+    uint8_t* map;
+    ptrdiff_t stride;
+    size_t mapStride;
 #ifdef TCANNY_PROF
     uint64_t edgeNs = 0;
 #endif
 
-    float* row(int y) const noexcept { return blur + pitch * (y % depth); }
     float* g(int y) const noexcept { return gradient + pitch * (y % 3); }
     int* dir(int y) const noexcept { return direction + stride * (y % 3); }
 
-    // Reflect logical image indices before mapping them to slots. A single reflection
-    // suffices even at height 3 because the maximum radius is two.
-    float* mirrored(int y) const noexcept {
-        return row(y < 0 ? -y : y >= height ? height - 1 - (y - height + 1) : y);
-    }
-
     void edge(int y) const noexcept {
-        const int op = d->op;
-        const float* prev = mirrored(y - 1);
-        const float* next = mirrored(y + 1);
         float* gy = g(y);
-        if (op == PREWITT)
-            edgeRow<true>(nullptr, prev, row(y), next, nullptr, gy, dir(y), width, PREWITT, d->scale);
-        else
-            edgeRow<true>(op == FDOG ? mirrored(y - 2) : nullptr, prev, row(y), next,
-                          op == FDOG ? mirrored(y + 2) : nullptr, gy, dir(y), width, op, d->scale);
+        gradientRow(y, gy, dir(y));
         gy[-1] = gy[1];
         gy[width] = gy[width - 2];
         if (y >= 1)
@@ -596,18 +535,8 @@ struct RollingCanny {
 #ifdef TCANNY_PROF
         const auto start = tcprof::enabled() ? tcprof::now() : 0;
 #endif
-        float* line = row(y);
-        const int radius = depth / 2;
-        for (int i = 1; i <= radius; ++i) {
-            line[-i] = line[i];
-            line[width - 1 + i] = line[width - 1 - i];
-        }
-        if (y >= radius)
-            edge(y - radius);
+        consume(y, [&](int i) { edge(i); });
         if (y == height - 1) {
-            // Flush the bottom reflected blur rows, then the last NMS row.
-            for (int i = height - radius; i < height; ++i)
-                edge(i);
             nmsRow(dir(y), g(y - 1), g(y), g(y - 1), map + mapStride * height, width, mapStride, d->t_h, d->t_l);
             std::fill_n(map, mapStride, uint8_t{ 0 });
             std::fill_n(map + mapStride * (height + 1), mapStride, uint8_t{ 0 });
@@ -714,36 +643,65 @@ static void binarizeEdgeMap(const uint8_t* map, pixel_t* dstp, const int width, 
     }
 }
 
-template<typename pixel_t, bool clampFP = true>
-static void discretizeGM(const float* _srcp, pixel_t* dstp, const int width, const int height, const ptrdiff_t srcStride, const ptrdiff_t dstStride,
-                         const int peak) noexcept {
+template<typename pixel_t, bool clampFP>
+static void writeRow(const float* input, pixel_t* dstp, int width, int peak) noexcept {
     const DF df;
     const DI di;
     const int step{ static_cast<int>(hn::Lanes(df)) };
+    for (int x = 0; x < width; x += step) {
+        auto srcp{ hn::LoadU(df, input + x) };
 
-    for (auto y{ 0 }; y < height; y++) {
-        for (auto x{ 0 }; x < width; x += step) {
-            auto srcp{ hn::LoadU(df, _srcp + x) };
-
-            if constexpr (std::is_same_v<pixel_t, float>) {
-                if constexpr (clampFP)
-                    hn::Stream(hn::Min(hn::Max(srcp, hn::Zero(df)), hn::Set(df, 1.0f)), df, dstp + x);
-                else
-                    hn::Stream(srcp, df, dstp + x);
-            } else {
-                // Saturating demotion, then (16-bit) the peak; truncation as VCL's truncatei.
-                const hn::Rebind<pixel_t, DF> dp;
-                auto result{ hn::DemoteTo(dp, hn::ConvertInRangeTo(di, srcp + hn::Set(df, 0.5f))) };
-                if constexpr (std::is_same_v<pixel_t, uint16_t>)
-                    result = hn::Min(result, hn::Set(dp, static_cast<uint16_t>(peak)));
-                hn::StoreU(result, dp, dstp + x);
-            }
+        if constexpr (std::is_same_v<pixel_t, float>) {
+            if constexpr (clampFP)
+                hn::Stream(hn::Min(hn::Max(srcp, hn::Zero(df)), hn::Set(df, 1.0f)), df, dstp + x);
+            else
+                hn::Stream(srcp, df, dstp + x);
+        } else {
+            // Saturating demotion, then (16-bit) the peak; truncation as VCL's truncatei.
+            const hn::Rebind<pixel_t, DF> dp;
+            auto result{ hn::DemoteTo(dp, hn::ConvertInRangeTo(di, srcp + hn::Set(df, 0.5f))) };
+            if constexpr (std::is_same_v<pixel_t, uint16_t>)
+                result = hn::Min(result, hn::Set(dp, static_cast<uint16_t>(peak)));
+            hn::StoreU(result, dp, dstp + x);
         }
-
-        _srcp += srcStride;
-        dstp += dstStride;
     }
 }
+
+// Mode 1 converts the gradient while the row is hot. Mode -1 skips the gradient
+// and preserves unclamped float output, even for samples outside [0, 1].
+template<typename pixel_t>
+struct RollingOutput : BlurWindow {
+    float* gradient;
+    pixel_t* dst;
+    ptrdiff_t dstStride;
+#ifdef TCANNY_PROF
+    uint64_t gradientNs = 0, outputNs = 0;
+#endif
+
+    void complete(int y) noexcept {
+        consume(y, [&](int i) {
+#ifdef TCANNY_PROF
+            auto start = tcprof::enabled() ? tcprof::now() : 0;
+#endif
+            if (d->mode == 1) {
+                gradientRow(i, gradient, nullptr);
+#ifdef TCANNY_PROF
+                if (start) {
+                    const auto end = tcprof::now();
+                    gradientNs += end - start;
+                    start = end;
+                }
+#endif
+                writeRow<pixel_t, true>(gradient, dst + dstStride * i, width, d->peak);
+            } else {
+                writeRow<pixel_t, false>(row(i), dst + dstStride * i, width, d->peak);
+            }
+#ifdef TCANNY_PROF
+            if (start) outputNs += tcprof::now() - start;
+#endif
+        });
+    }
+};
 
 template<typename pixel_t>
 void filter_simd(const VSFrame* src, VSFrame* dst, const TCannyData* const VS_RESTRICT d, TCannyScratch* scratch, const VSAPI* vsapi) noexcept {
@@ -760,7 +718,7 @@ void filter_simd(const VSFrame* src, VSFrame* dst, const TCannyData* const VS_RE
             auto gradient{ scratch->gradient.get() + bgStride + d->radiusAlign };
             const auto produce = [&](auto& out, float* temp) {
                 if (d->radiusH[plane] && d->radiusV[plane])
-                    if constexpr (kBlurRing<pixel_t>)
+                    if constexpr (kBlurRing<pixel_t, true>)
                         gaussianBlurRing(srcp, temp, out, width, height, stride, d->radiusH[plane], d->radiusV[plane],
                                          d->weightsH[plane].data(), d->weightsV[plane].data(), scratch->blurRows.get(), tcannyBlurRowsPitch(width));
                     else
@@ -769,7 +727,7 @@ void filter_simd(const VSFrame* src, VSFrame* dst, const TCannyData* const VS_RE
                 else if (d->radiusH[plane])
                     gaussianBlurH(srcp, temp, out, width, height, stride, d->radiusH[plane], d->weightsH[plane].data());
                 else if (d->radiusV[plane])
-                    if constexpr (kBlurRing<pixel_t>)
+                    if constexpr (kBlurRing<pixel_t, false>)
                         gaussianBlurVRing(srcp, out, width, height, stride, d->radiusV[plane], d->weightsV[plane].data(),
                                           scratch->blurRows.get(), tcannyBlurRowsPitch(width));
                     else
@@ -778,11 +736,11 @@ void filter_simd(const VSFrame* src, VSFrame* dst, const TCannyData* const VS_RE
                     copyPlane(srcp, out, width, height, stride);
             };
 
+            const BlurWindow window{ blur, width, height, bgStride, d, d->mode == -1 ? 1 : tcannyBlurDepth(d->op) };
             CPU_BEGIN_PLANE();
             if (d->mode == 0) {
                 const auto mapStride{ tcannyEdgeMapStride(width) };
-                RollingCanny out{ blur, gradient, scratch->direction.get(), scratch->edgeMap.get(), width, height,
-                                  stride, bgStride, mapStride, d, tcannyBlurDepth(d->op) };
+                RollingCanny out{ window, gradient, scratch->direction.get(), scratch->edgeMap.get(), stride, mapStride };
                 // The three gradient slots can all be live. Use the spare leading row for the vertical pass.
                 produce(out, gradient - bgStride);
 #ifdef TCANNY_PROF
@@ -796,21 +754,18 @@ void filter_simd(const VSFrame* src, VSFrame* dst, const TCannyData* const VS_RE
                 traceEdges(scratch->edgeMap.get(), scratch->edgeStack, width, height, mapStride);
                 CPU_END_STAGE(trace);
                 binarizeEdgeMap(scratch->edgeMap.get(), dstp, width, height, mapStride, stride, d->peak);
+                CPU_END_STAGE(output);
             } else {
-                BlurPlane out{ blur, bgStride };
-                produce(out, gradient);
-                CPU_END_STAGE(blur);
-                if (d->mode == 1) {
-                    detectEdge(blur, gradient, width, height, bgStride, d->op, d->scale);
-                    CPU_END_STAGE(gradient);
+                RollingOutput<pixel_t> out{ window, gradient, dstp, stride };
+                produce(out, gradient - bgStride);
+#ifdef TCANNY_PROF
+                if (stageStart) {
+                    scratch->profile->blur.add(tcprof::now() - stageStart - out.gradientNs - out.outputNs);
+                    scratch->profile->gradient.add(out.gradientNs);
+                    scratch->profile->output.add(out.outputNs);
                 }
+#endif
             }
-
-            if (d->mode == 1)
-                discretizeGM(gradient, dstp, width, height, bgStride, stride, d->peak);
-            else if (d->mode == -1)
-                discretizeGM<pixel_t, false>(blur, dstp, width, height, bgStride, stride, d->peak);
-            CPU_END_STAGE(output);
         }
     }
 }

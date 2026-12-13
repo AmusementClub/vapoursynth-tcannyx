@@ -498,11 +498,11 @@ void tcannyProcessCpu(const VSFrame *src, VSFrame *dst, const TCannyData *d, con
     scratch.profile = &pool.profile;
     if (tcprof::enabled()) ++pool.profile.frames;
 #endif
-    // Gradient starts one row into the allocation. Blur needs only that temporary row.
-    // Fused SIMD NMS cycles three rows, scalar NMS needs a full plane with both halos.
+    // SIMD uses the leading gradient halo as the separable blur workspace. Only
+    // NMS needs to keep more than one gradient; the scalar path still uses planes.
     const bool edges = d->mode == 0;
-    const size_t rows = d->mode == -1 ? 1 : (edges && pool.simd ? 3 : height);
-    const size_t blurHeight = edges && pool.simd ? tcannyBlurDepth(d->op) : height;
+    const size_t rows = pool.simd ? (edges ? 3 : 1) : (d->mode == -1 ? 1 : height);
+    const size_t blurHeight = pool.simd ? (d->mode == -1 ? 1 : tcannyBlurDepth(d->op)) : height;
     ensureBuffer<float>(scratch.blur, scratch.blurCount, pitch * blurHeight, d->alignment);
     ensureBuffer<float>(scratch.gradient, scratch.gradientCount, pitch * (rows + 2), d->alignment);
     if (edges)

@@ -136,12 +136,15 @@ def run_rolling_tests(core) -> None:
         src = noise_clip(core, vs.GRAYS, w, h, 42, 2, 0.9)
         for sx, sy in ((sigma, sigma), (sigma, 0.0), (0.0, sigma)):
             blurred = core.tcannyx.TCanny(src, mode=-1, sigma=sx, sigma_v=sy, backend="cpu")
-            for op in (0, 1, 2, 3, 4, 6):
-                direct = core.tcannyx.TCanny(src, mode=0, op=op, sigma=sx, sigma_v=sy, backend="cpu")
-                split = core.tcannyx.TCanny(blurred, mode=0, op=op, sigma=0.0, backend="cpu")
-                for n in range(2):
-                    a, b = direct.get_frame(n), split.get_frame(n)
-                    assert np.asarray(a[0]).tobytes() == np.asarray(b[0]).tobytes(), (w, h, sx, sy, op, n)
+            for mode in (0, 1):
+                for op in range(7):
+                    if mode == 0 and op == 5:
+                        continue
+                    direct = core.tcannyx.TCanny(src, mode=mode, op=op, sigma=sx, sigma_v=sy, backend="cpu")
+                    split = core.tcannyx.TCanny(blurred, mode=mode, op=op, sigma=0.0, backend="cpu")
+                    for n in range(2):
+                        a, b = direct.get_frame(n), split.get_frame(n)
+                        assert np.asarray(a[0]).tobytes() == np.asarray(b[0]).tobytes(), (w, h, sx, sy, mode, op, n)
 
 
 def run_scratch_reuse_tests(core) -> None:
