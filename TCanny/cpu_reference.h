@@ -16,7 +16,7 @@ static constexpr float fltLowest = std::numeric_limits<float>::lowest();
 using TCannyFilter = void (*)(const VSFrame *, VSFrame *, const TCannyData *, TCannyScratch *, const VSAPI *) noexcept;
 // SIMD filter for `opt` (cpu_simd.cpp): 0 = best target this CPU has (nullptr if none), 2/3/4 = SSE2/AVX2/AVX-512.
 // Throws if the CPU or architecture lacks the requested one.
-TCannyFilter tcannySelectSimd(int bytesPerSample, int opt);
+TCannyFilter tcannySelectSimd(int bytesPerSample, int opt, int mode);
 
 using unique_float = std::unique_ptr<float[], decltype(&vsh::vsh_aligned_free)>;
 using unique_int = std::unique_ptr<int[], decltype(&vsh::vsh_aligned_free)>;

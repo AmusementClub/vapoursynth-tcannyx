@@ -130,9 +130,24 @@ def run_hysteresis_tests(core) -> None:
         assert np.array_equal(np.asarray(actual[0]), np.asarray(expected[0])), label
 
 
+def run_prewitt8_tests(core) -> None:
+    """Exercise mirrored 8-bit samples, interior vectors and every 8-pixel tail."""
+    for width in (3, 8, 16, *range(32, 40)):
+        src = noise_clip(core, vs.GRAY8, width, 7, 53, 2, 0.2)
+        for scale in (0.5, 1.0):
+            # With these binary scales the squared differences and their sum
+            # are exactly representable, even when the SIMD path uses FMA.
+            kw = dict(backend="cpu", sigma=0.0, mode=1, op=1, scale=scale)
+            ref = core.tcannyx.TCanny(src, opt=1, **kw)
+            simd = core.tcannyx.TCanny(src, opt=0, **kw)
+            for n in range(2):
+                a, b = ref.get_frame(n), simd.get_frame(n)
+                assert np.array_equal(np.asarray(a[0]), np.asarray(b[0])), (width, scale, n)
+
+
 def run_rolling_tests(core) -> None:
     """GRAYS mode -1 preserves the exact float intermediate, including its mirrored borders."""
-    for w, h, sigma in ((3, 3, 0.5), (17, 4, 1.0), (31, 6, 1.5), (65, 19, 1.5)):
+    for w, h, sigma in ((3, 3, 0.5), (17, 4, 1.0), (31, 6, 1.5), (33, 13, 4.0), (65, 19, 1.5)):
         src = noise_clip(core, vs.GRAYS, w, h, 42, 2, 0.9)
         for sx, sy in ((sigma, sigma), (sigma, 0.0), (0.0, sigma)):
             blurred = core.tcannyx.TCanny(src, mode=-1, sigma=sx, sigma_v=sy, backend="cpu")
@@ -186,6 +201,7 @@ def main() -> None:
     run_small_plane_tests(core)
     run_backend_tests(core)
     run_format_tests(core)
+    run_prewitt8_tests(core)
     run_rolling_tests(core)
     run_scratch_reuse_tests(core)
     run_hysteresis_tests(core)

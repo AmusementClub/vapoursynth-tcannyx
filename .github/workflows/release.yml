@@ -199,7 +199,7 @@ jobs:
         with:
           # A draft is visible only to maintainers; review it and press Publish on GitHub.
           draft: true
-          name: ${{ github.ref_name }}
+          name: "${{ github.ref_name == 'r2' && 'r2: The Edges Of The Night' || github.ref_name }}"
           body_path: ${{ runner.temp }}/notes.md
           generate_release_notes: true
           files: dist/**

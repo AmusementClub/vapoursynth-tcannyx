@@ -468,7 +468,7 @@ CpuProfile::~CpuProfile() {
 
 void tcannySetupCpu(TCannyData *d) {
     const int bytesPerSample = d->vi->format.bytesPerSample;
-    d->filter = d->opt == 1 ? nullptr : tcannySelectSimd(bytesPerSample, d->opt);
+    d->filter = d->opt == 1 ? nullptr : tcannySelectSimd(bytesPerSample, d->opt, d->mode);
     const bool simd = d->filter != nullptr;
     if (!simd)
         d->filter = bytesPerSample == 1 ? filter_c<uint8_t> : bytesPerSample == 2 ? filter_c<uint16_t> : filter_c<float>;
