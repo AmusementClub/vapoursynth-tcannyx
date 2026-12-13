@@ -59,6 +59,9 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+          # CUDA 13.3.1 cudafe++ crashes with the runner's MSVC 14.52.
+          # Select the installed VS 2022 toolset for both cl and nvcc.
+          toolset: '14.44'
       - name: Restore Vulkan headers
         if: matrix.vulkan
         id: vulkan-headers

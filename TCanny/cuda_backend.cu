@@ -45,7 +45,7 @@ __device__ __forceinline__ void storeConstant(unsigned char *p, bool on, int pea
 __device__ __forceinline__ void storeConstant(unsigned short *p, bool on, int peak) { *p = on ? static_cast<unsigned short>(peak) : 0; }
 
 template <typename S, typename D>
-__global__ void tcanny_blur_h(const S *src, D *dst, int width, int height, int srcStride, int dstStride, int radius, const float *weights, int peak) {
+__global__ void tcanny_blur_h(const S *src, D *dst, int width, int height, int srcStride, int dstStride, int radius, const float *weights, int peak = 0) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
@@ -56,7 +56,7 @@ __global__ void tcanny_blur_h(const S *src, D *dst, int width, int height, int s
 }
 
 template <typename S, typename D>
-__global__ void tcanny_blur_v(const S *src, D *dst, int width, int height, int srcStride, int dstStride, int radius, const float *weights, int peak) {
+__global__ void tcanny_blur_v(const S *src, D *dst, int width, int height, int srcStride, int dstStride, int radius, const float *weights, int peak = 0) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
@@ -66,31 +66,15 @@ __global__ void tcanny_blur_v(const S *src, D *dst, int width, int height, int s
     storeSample(&dst[static_cast<size_t>(y) * dstStride + x], sum, -1, peak);
 }
 
-// Keep the sampling policy in a named device type so the CUDA front end
-// does not have to lower nested captures in the two gradient kernels.
-template <typename T, bool direct>
-struct GradientSampler {
-    const T *src;
-    const float *blur;
-    int width, height, srcStride, blurStride;
-
-    __device__ __forceinline__ float operator()(int x, int y) const {
-        x = mirror_coord(x, width);
-        y = mirror_coord(y, height);
-        if constexpr (!direct) {
-            if (blur) return blur[y * blurStride + x];
-            // Retain the original raw-path code generation for the fused kernel.
-            x = mirror_coord(x, width);
-            y = mirror_coord(y, height);
-        }
-        return static_cast<float>(src[y * srcStride + x]);
-    }
-};
-
-template <typename T, bool direct>
+template <typename T, bool direct = false>
 __device__ __forceinline__ float mag_at(const T *src, const float *blur, int width, int height, int srcStride,
                                         int blurStride, int op, float scale, int x, int y, float &gx, float &gy) {
-    const GradientSampler<T, direct> sample{src, blur, width, height, srcStride, blurStride};
+    const auto raw = [&](int sx, int sy) { sx = mirror_coord(sx, width); sy = mirror_coord(sy, height); return static_cast<float>(src[sy * srcStride + sx]); };
+    const auto sample = [&](int sx, int sy) {
+        sx = mirror_coord(sx, width); sy = mirror_coord(sy, height);
+        if constexpr (direct) return static_cast<float>(src[sy * srcStride + sx]);
+        return blur ? blur[sy * blurStride + sx] : raw(sx, sy);
+    };
     const float c1 = sample(x - 1, y - 1), c2 = sample(x, y - 1), c3 = sample(x + 1, y - 1);
     const float c4 = sample(x - 1, y), c6 = sample(x + 1, y);
     const float c7 = sample(x - 1, y + 1), c8 = sample(x, y + 1), c9 = sample(x + 1, y + 1);
@@ -141,7 +125,7 @@ __global__ void tcanny_gradient_nms_pack(const T *src, const float *blur, int wi
     const int index = (ty + 1) * 34 + tx + 1;
     const int lane = ty * 32 + tx;
     float gx, gy;
-    float value = mag_at<T, false>(src, blur, width, height, srcStride, blurStride, op, scale,
+    float value = mag_at(src, blur, width, height, srcStride, blurStride, op, scale,
                          mirror_coord(x, width), mirror_coord(y, height), gx, gy);
     mags[index] = value;
     float angle = atan2f(gy, gx);
@@ -151,7 +135,7 @@ __global__ void tcanny_gradient_nms_pack(const T *src, const float *blur, int wi
     if (lane < 84) {
         const int ix = lane < 68 ? lane % 34 : (lane % 2) * 33;
         const int iy = lane < 68 ? (lane / 34) * 9 : (lane - 68) / 2 + 1;
-        mags[iy * 34 + ix] = mag_at<T, false>(src, blur, width, height, srcStride, blurStride, op, scale,
+        mags[iy * 34 + ix] = mag_at(src, blur, width, height, srcStride, blurStride, op, scale,
                                     mirror_coord(ox + ix - 1, width), mirror_coord(oy + iy - 1, height), gx, gy);
     }
     __syncthreads();
@@ -709,7 +693,7 @@ bool processPlaneAs(const VSVULKANAPI *vk, const VSAPI *vsapi, CudaState &state,
     }
     if (radiusV > 0) {
         tcanny_blur_v<<<grid, block, 0, stream>>>(static_cast<const T *>(source), static_cast<float *>(slot.bufferV), width, height, sourceStride, temporaryStride,
-                                                  radiusV, state.weights + state.offsetV[plane], 0);
+                                                  radiusV, state.weights + state.offsetV[plane]);
         source = slot.bufferV;
         sourceStride = temporaryStride;
     }
@@ -726,11 +710,11 @@ bool processPlaneAs(const VSVULKANAPI *vk, const VSAPI *vsapi, CudaState &state,
     if (radiusH > 0) {
         // After the vertical pass the source is the float temporary, otherwise the typed input.
         if (radiusV > 0)
-            tcanny_blur_h<float, float><<<grid, block, 0, stream>>>(static_cast<const float *>(source), static_cast<float *>(slot.bufferH), width, height, sourceStride,
-                                                             temporaryStride, radiusH, state.weights + state.offsetH[plane], 0);
+            tcanny_blur_h<float><<<grid, block, 0, stream>>>(static_cast<const float *>(source), static_cast<float *>(slot.bufferH), width, height, sourceStride,
+                                                             temporaryStride, radiusH, state.weights + state.offsetH[plane]);
         else
-            tcanny_blur_h<T, float><<<grid, block, 0, stream>>>(static_cast<const T *>(source), static_cast<float *>(slot.bufferH), width, height, sourceStride,
-                                                         temporaryStride, radiusH, state.weights + state.offsetH[plane], 0);
+            tcanny_blur_h<T><<<grid, block, 0, stream>>>(static_cast<const T *>(source), static_cast<float *>(slot.bufferH), width, height, sourceStride,
+                                                         temporaryStride, radiusH, state.weights + state.offsetH[plane]);
         source = slot.bufferH;
         sourceStride = temporaryStride;
     }
